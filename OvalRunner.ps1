@@ -376,7 +376,36 @@ function Set-FileDialogPath {
     return $true
 }
 
+function Write-TopWindows {
+    <#
+        Список всех окон верхнего уровня. Нужен, когда ожидаемый диалог
+        не нашёлся: сразу видно, что на самом деле открылось.
+    #>
+    param([string]$Caption)
+
+    Write-Log ("--- окна верхнего уровня: $Caption ---")
+    $count = 0
+    try {
+        $all = $AE::RootElement.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)
+        $count = $all.Count
+        foreach ($w in $all) {
+            try {
+                $line = '  [{0}] "{1}" PID={2} cls={3}' -f $w.Current.ControlType.ProgrammaticName, $w.Current.Name, $w.Current.ProcessId, $w.Current.ClassName
+                if ($script:LogPath) { Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8 }
+            } catch { }
+        }
+    } catch {
+        Write-Log ("  не удалось перечислить окна: {0}" -f $_.Exception.Message) 'WARN'
+    }
+    Write-Log ("  всего окон: {0}" -f $count)
+}
+
 function Get-FileDialog {
+    <#
+        Ждёт диалог выбора файла. Сначала стандартный Windows (#32770),
+        затем — собственное окно приложения с подходящим заголовком:
+        ScanOVAL может использовать и свой диалог.
+    #>
     param([int]$TimeoutSec = 20)
 
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
@@ -386,6 +415,17 @@ function Get-FileDialog {
             $dlg = $AE::RootElement.FindFirst($TS::Children, $cond)
             if ($dlg) { return $dlg }
         } catch { }
+
+        try {
+            $all = $AE::RootElement.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)
+            foreach ($w in $all) {
+                try {
+                    $nm = $w.Current.Name
+                    if ($nm -match '(?i)^(открыт|выбор файла|open|выберите файл)') { return $w }
+                } catch { }
+            }
+        } catch { }
+
         Start-Sleep -Milliseconds 500
     }
     return $null
@@ -538,8 +578,9 @@ try {
         [void](Invoke-Element -Element $loadBtn)
         Start-Sleep -Seconds 2
 
-        $dlg = Get-FileDialog -TimeoutSec 30
+        $dlg = Get-FileDialog -TimeoutSec 20
         if (-not $dlg) {
+            Write-TopWindows -Caption 'после нажатия кнопки выбора XML'
             throw 'диалог выбора файла не открылся'
         }
         Write-Log 'Диалог выбора файла открыт'
@@ -609,12 +650,13 @@ try {
     [void](Invoke-Element -Element $saveBtn)
     Start-Sleep -Seconds 2
 
-    $dlg = Get-FileDialog -TimeoutSec 30
+    $dlg = Get-FileDialog -TimeoutSec 20
     if ($dlg) {
         Write-Log 'Диалог сохранения открыт'
         [void](Set-FileDialogPath -DialogRoot $dlg -Path $reportPath)
     } else {
         Write-Tree -Caption 'после нажатия кнопки отчёта' -Root $win
+        Write-TopWindows -Caption 'после нажатия кнопки отчёта'
         throw 'диалог сохранения отчёта не открылся'
     }
 
