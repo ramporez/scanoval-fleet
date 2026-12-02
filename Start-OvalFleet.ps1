@@ -1321,12 +1321,28 @@ function Build-Act {
         return
     }
 
-    $groups = $scanned | Group-Object -Property { if ($_.Ispdn) { $_.Ispdn } else { 'ИСПДн не указана' } }
+    # АРМ может иметь доступ к нескольким системам (в списке они через запятую).
+    # Такой АРМ попадает в акт каждой системы, где он указан.
+    $bySystem = @{}
+    foreach ($a in $scanned) {
+        $systems = @()
+        if ($a.Ispdn) {
+            $systems = @($a.Ispdn -split '[,;/]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        }
+        if ($systems.Count -eq 0) { $systems = @('ИСПДн не указана') }
+
+        foreach ($s in $systems) {
+            if (-not $bySystem.ContainsKey($s)) {
+                $bySystem[$s] = New-Object System.Collections.ArrayList
+            }
+            [void]$bySystem[$s].Add($a)
+        }
+    }
+
     $made = 0
 
-    foreach ($g in $groups) {
-        $ispdn = $g.Name
-        $rows  = @($g.Group)
+    foreach ($ispdn in ($bySystem.Keys | Sort-Object)) {
+        $rows  = @($bySystem[$ispdn])
 
         $sumCrit = 0; $sumHigh = 0; $sumMed = 0; $sumLow = 0; $sumAll = 0
 
