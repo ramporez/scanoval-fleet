@@ -29,6 +29,15 @@
 .PARAMETER CollectDir
     Локальная папка, куда собираются HTML-отчёты.
 
+.PARAMETER ScanTimeoutMin
+    Сколько ждать отчёт по одному АРМ, минут. По умолчанию 30.
+    Ориентир: на реальной машине проверка занимает 3-5 минут, на слабой с большим
+    числом уязвимостей — до 15-20. Худший случай на АРМ = ScanTimeoutMin * ScanAttempts.
+
+.PARAMETER ScanAttempts
+    Сколько раз перезапускать агента, если он не смог. По умолчанию 3.
+    Закрытое пользователем окно, зависший ScanOVAL — всё лечится повтором.
+
 .PARAMETER Transport
     PsExec - запуск через «psexec -i -s»: GUI виден, пароли не нужны. Рекомендуется.
     WinRM  - задача планировщика под вошедшим пользователем (LogonType Interactive).
@@ -59,7 +68,7 @@ param(
     [string]        $InstallMode        = 'Msi',
     [string]        $PsExecPath,
     [System.Management.Automation.PSCredential] $Credential,
-    [int]           $ScanTimeoutMin     = 90,
+    [int]           $ScanTimeoutMin     = 30,
     [int]           $ScanAttempts       = 3,
     [int]           $MaxParallel        = 1,
     [string]        $NamePattern        = 'ARM[-_ ]?{0}',
