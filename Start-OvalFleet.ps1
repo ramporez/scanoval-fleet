@@ -430,7 +430,7 @@ function Resolve-Configuration {
     Write-Log ("Транспорт   : " + $script:Cfg.Transport) 'OK'
 
     # --- учётные данные
-    if (-not $script:Cfg.Credential -and -not $script:Cfg.DryRun -and -not $PackageOnly -and -not $CollectOnly) {
+    if (-not $script:Cfg.Credential -and -not $script:Cfg.DryRun -and -not $PackageOnly -and -not $CollectOnly -and -not $SkipWizard) {
         $dom = $env:USERDOMAIN
         $usr = $env:USERNAME
         if (Confirm-Action -Prompt "Использовать текущие учётные данные ($dom\$usr) для доступа к АРМ?" -DefaultYes $true) {
