@@ -60,6 +60,7 @@ param(
     [string]        $PsExecPath,
     [System.Management.Automation.PSCredential] $Credential,
     [int]           $ScanTimeoutMin     = 90,
+    [int]           $ScanAttempts       = 3,
     [int]           $MaxParallel        = 1,
     [string]        $NamePattern        = 'ARM[-_ ]?{0}',
     [switch]        $UseAD,
@@ -89,6 +90,7 @@ $script:Cfg = @{
     PsExecPath      = $PsExecPath
     Credential      = $Credential
     TimeoutMin      = $ScanTimeoutMin
+    ScanAttempts    = $ScanAttempts
     MaxParallel     = $MaxParallel
     NamePattern     = $NamePattern
     UseAD           = [bool]$UseAD
@@ -1059,19 +1061,35 @@ function Invoke-FleetScan {
 
     foreach ($a in $online) {
         Write-Log ("--- {0} ({1}) ---" -f $a.Host, (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $a))
-        try {
-            Start-RemoteScan -Computer $a.Host -Arm $a
-            $res = Wait-RemoteScan -Computer $a.Host -Arm $a -TimeoutMin $script:Cfg.TimeoutMin
-            if ($res.Ok) {
-                $a.ScanStatus = 'OK'
-                Write-Log ("{0}: отчёт получен" -f $a.Host) 'OK'
-            } else {
+
+        $attempts = $script:Cfg.ScanAttempts
+        $done = $false
+
+        for ($att = 1; $att -le $attempts; $att++) {
+            if ($att -gt 1) {
+                Write-Log ("{0}: повторная попытка {1} из {2} (окно могли закрыть или программа не запустилась)" -f $a.Host, $att, $attempts) 'WARN'
+                Start-Sleep -Seconds 15
+            }
+
+            try {
+                Start-RemoteScan -Computer $a.Host -Arm $a
+                $res = Wait-RemoteScan -Computer $a.Host -Arm $a -TimeoutMin $script:Cfg.TimeoutMin
+                if ($res.Ok) {
+                    $a.ScanStatus = 'OK'
+                    Write-Log ("{0}: отчёт получен" -f $a.Host) 'OK'
+                    $done = $true
+                    break
+                }
                 $a.ScanStatus = 'FAILED'
                 Write-Log ("{0}: {1}" -f $a.Host, $res.Reason) 'ERR'
+            } catch {
+                $a.ScanStatus = 'ERROR'
+                Write-Log ("{0}: {1}" -f $a.Host, $_.Exception.Message) 'ERR'
             }
-        } catch {
-            $a.ScanStatus = 'ERROR'
-            Write-Log ("{0}: {1}" -f $a.Host, $_.Exception.Message) 'ERR'
+        }
+
+        if (-not $done) {
+            Write-Log ("{0}: все {1} попытки не удались" -f $a.Host, $attempts) 'ERR'
         }
 
         # чистим задачу

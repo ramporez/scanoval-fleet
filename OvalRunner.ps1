@@ -188,17 +188,48 @@ function Invoke-Element {
 }
 
 function Wait-Window {
-    param([int]$ProcessId, [int]$TimeoutSec = 90)
+    <#
+        Ждёт окно ScanOVAL. Сначала ищет по PID процесса, затем — любое окно,
+        в чьём заголовке или классе есть ScanOVAL: приложение может стартовать
+        через промежуточный процесс, и тогда PID не совпадает.
+        Если процесс завершился — не ждём впустую.
+    #>
+    param([int]$ProcessId, [int]$TimeoutSec = 120)
 
     $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $ProcessId)
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $tick = 0
 
     while ((Get-Date) -lt $deadline) {
         try {
             $win = $AE::RootElement.FindFirst($TS::Children, $cond)
             if ($win) { return $win }
         } catch { }
-        Start-Sleep -Milliseconds 500
+
+        # запасной поиск по заголовку — раз в пару секунд, чтобы не тормозить
+        $tick++
+        if ($tick % 4 -eq 0) {
+            try {
+                $all = $AE::RootElement.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)
+                foreach ($w in $all) {
+                    try {
+                        $nm = $w.Current.Name
+                        $cl = $w.Current.ClassName
+                        if ($nm -match 'ScanOVAL' -or $cl -match 'ScanOVAL') {
+                            Write-Log ("  окно найдено по заголовку: PID={0} имя='{1}'" -f $w.Current.ProcessId, $nm)
+                            return $w
+                        }
+                    } catch { }
+                }
+            } catch { }
+        }
+
+        if (-not (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) {
+            Write-Log '  процесс ScanOVAL завершился, ждать нечего' 'WARN'
+            return $null
+        }
+
+        Start-Sleep -Milliseconds 700
     }
     return $null
 }
@@ -329,7 +360,7 @@ if ($Calibrate) {
     if (-not $exe) { Write-Log 'ScanOVAL.exe не найден' 'ERR'; exit 2 }
     Write-Log ("Запуск: $exe")
     $proc = Start-Process -FilePath $exe -PassThru
-    $win = Wait-Window -ProcessId $proc.Id -TimeoutSec 120
+    $win = Wait-Window -ProcessId $proc.Id -TimeoutSec 300
     if (-not $win) { Write-Log 'Окно не появилось' 'ERR'; exit 3 }
     Start-Sleep -Seconds 3
     Write-Tree -Caption 'главное окно' -Root $win
@@ -380,9 +411,9 @@ try {
     # --- запуск
     Write-Log 'Запуск ScanOVAL...'
     $proc = Start-Process -FilePath $exe -PassThru
-    $win = Wait-Window -ProcessId $proc.Id -TimeoutSec 120
+    $win = Wait-Window -ProcessId $proc.Id -TimeoutSec 300
     if (-not $win) {
-        Write-Log 'Главное окно не появилось за 120 с' 'ERR'
+        Write-Log 'Главное окно не появилось за 300 с' 'ERR'
         # диагностика: что реально запущено и в какой сессии
         try {
             $mySession = (Get-Process -Id $PID).SessionId
