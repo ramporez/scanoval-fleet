@@ -250,16 +250,9 @@ function Invoke-Element {
         return $true
     } catch { }
 
-    # 4) фокус + Enter
-    try {
-        $Element.SetFocus()
-        Start-Sleep -Milliseconds 200
-        [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-        Write-Log '    нажато (фокус + Enter)'
-        return $true
-    } catch { }
-
-    Write-Log '    нажать не удалось ни одним способом' 'ERR'
+    # SendKeys здесь не годится: у процесса от SYSTEM нет активного рабочего
+    # стола ввода, и SendWait падает с «Отказано в доступе».
+    Write-Log '    нажать не удалось: нет InvokePattern и не вышло кликнуть' 'ERR'
     return $false
 }
 
@@ -377,48 +370,65 @@ function Set-FileDialogPath {
     }
 
     if (-not $target) {
-        Write-Log '  поле имени файла не найдено — ввожу с клавиатуры' 'WARN'
-        [System.Windows.Forms.SendKeys]::SendWait($Path)
-    } else {
-        $done = $false
-        try {
-            $vp = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-            $vp.SetValue($Path)
-            Write-Log ("  путь введён ({0}): {1}" -f $kind, $Path)
-            $done = $true
-        } catch { }
+        Write-Log '  поле имени файла не найдено' 'ERR'
+        Write-Tree -Caption 'диалог без поля имени файла' -Root $DialogRoot
+        return $false
+    }
 
-        if (-not $done) {
-            try {
-                $target.SetFocus()
-                Start-Sleep -Milliseconds 200
-                [System.Windows.Forms.SendKeys]::SendWait('^a')
-                [System.Windows.Forms.SendKeys]::SendWait($Path)
-                Write-Log ("  путь введён клавиатурой ({0})" -f $kind)
+    $done = $false
+
+    # 1) ValuePattern на самом поле
+    try {
+        $vp = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+        $vp.SetValue($Path)
+        Write-Log ("  путь введён ({0}): {1}" -f $kind, $Path)
+        $done = $true
+    } catch { }
+
+    # 2) ValuePattern на вложенном Edit — если попали в ComboBox
+    if (-not $done) {
+        try {
+            $inner = $target.FindFirst($TS::Descendants, $cEdit)
+            if ($inner) {
+                $vp = $inner.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                $vp.SetValue($Path)
+                Write-Log ("  путь введён во вложенное поле ({0}): {1}" -f $kind, $Path)
                 $done = $true
-            } catch {
-                Write-Log ("  не удалось ввести путь: {0}" -f $_.Exception.Message) 'ERR'
-                return $false
             }
-        }
+        } catch { }
+    }
+
+    if (-not $done) {
+        Write-Log '  не удалось ввести путь: нет ValuePattern' 'ERR'
+        Write-Tree -Caption 'диалог, поле не принимает значение' -Root $DialogRoot
+        return $false
     }
 
     Start-Sleep -Milliseconds 400
 
-    # кнопка подтверждения
+    # кнопка подтверждения: сначала стандартный IDOK (AutomationId 1), затем по названию
     $ok = $null
     try {
-        $bName = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, 'Открыть')
-        $bType = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Button)
-        $ok = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($bName, $bType)))
+        $cId1  = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, '1')
+        $cBtn  = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Button)
+        $ok = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($cId1, $cBtn)))
     } catch { }
 
-    if ($ok) {
-        [void](Invoke-Element -Element $ok)
-    } else {
-        [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    if (-not $ok) {
+        try {
+            $bName = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, 'Открыть')
+            $cBtn  = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Button)
+            $ok = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($bName, $cBtn)))
+        } catch { }
     }
 
+    if (-not $ok) {
+        Write-Log '  кнопка «Открыть» не найдена' 'ERR'
+        Write-Tree -Caption 'диалог без кнопки подтверждения' -Root $DialogRoot
+        return $false
+    }
+
+    [void](Invoke-Element -Element $ok)
     Start-Sleep -Milliseconds 500
     return $true
 }
@@ -664,6 +674,7 @@ try {
             throw 'диалог выбора файла не открылся'
         }
         Write-Log 'Диалог выбора файла открыт'
+        Write-Tree -Caption 'диалог выбора файла' -Root $dlg
         [void](Set-FileDialogPath -DialogRoot $dlg -Path $def)
 
         # список разобран, когда становится активной кнопка запуска
