@@ -402,9 +402,10 @@ function Write-TopWindows {
 
 function Get-FileDialog {
     <#
-        Ждёт диалог выбора файла. Сначала стандартный Windows (#32770),
-        затем — собственное окно приложения с подходящим заголовком:
-        ScanOVAL может использовать и свой диалог.
+        Ждёт диалог выбора файла.
+        Ищем и на верхнем уровне рабочего стола, и вложенно: диалог может быть
+        дочерним окном ScanOVAL, а не самостоятельным окном.
+        Плюс запасной поиск по заголовку — на случай своего диалога приложения.
     #>
     param([int]$TimeoutSec = 20)
 
@@ -412,7 +413,11 @@ function Get-FileDialog {
     while ((Get-Date) -lt $deadline) {
         try {
             $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, '#32770')
+
             $dlg = $AE::RootElement.FindFirst($TS::Children, $cond)
+            if ($dlg) { return $dlg }
+
+            $dlg = $AE::RootElement.FindFirst($TS::Descendants, $cond)
             if ($dlg) { return $dlg }
         } catch { }
 
@@ -429,6 +434,33 @@ function Get-FileDialog {
         Start-Sleep -Milliseconds 500
     }
     return $null
+}
+
+function Dismiss-AccessPrompt {
+    <#
+        Windows иногда показывает «Доступ к папке запрещён» с кнопкой
+        «Продолжить» — например, когда папка создана другим пользователем.
+        Такое окно перекрывает диалог выбора файла.
+        Ищем напрямую по условию: обход всего дерева был бы слишком медленным.
+    #>
+    for ($i = 0; $i -lt 3; $i++) {
+        $clicked = $false
+        try {
+            $condName = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, 'Продолжить')
+            $condType = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Button)
+            $cond     = New-Object System.Windows.Automation.AndCondition($condName, $condType)
+
+            $btn = $AE::RootElement.FindFirst($TS::Descendants, $cond)
+            if ($btn) {
+                Write-Log '  окно «Доступ к папке» — нажимаю «Продолжить»'
+                [void](Invoke-Element -Element $btn)
+                $clicked = $true
+                Start-Sleep -Seconds 1
+            }
+        } catch { }
+
+        if (-not $clicked) { return }
+    }
 }
 
 #endregion
@@ -577,6 +609,7 @@ try {
 
         [void](Invoke-Element -Element $loadBtn)
         Start-Sleep -Seconds 2
+        Dismiss-AccessPrompt
 
         $dlg = Get-FileDialog -TimeoutSec 20
         if (-not $dlg) {
