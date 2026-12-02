@@ -157,6 +157,53 @@ function Find-Element {
     return $null
 }
 
+function Find-ControlButton {
+    <#
+        У кнопок ScanOVAL нет текстовых подписей — только иконки, поэтому
+        искать по имени бесполезно. Зато у контейнеров есть стабильный
+        ClassName: FileOpenControl, StartStopControl, OpenSaveReportControl.
+        Берём контейнер по классу и внутри него — кнопку по индексу.
+    #>
+    param(
+        [System.Windows.Automation.AutomationElement]$Root,
+        [Parameter(Mandatory)][string]$ControlClass,
+        [int]$Index = 0,
+        [ValidateSet('Any','Enabled','Disabled')][string]$State = 'Any',
+        [int]$TimeoutSec = 20
+    )
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+
+    do {
+        try {
+            $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, $ControlClass)
+            $ctl = $Root.FindFirst($TS::Descendants, $cond)
+
+            if ($ctl) {
+                $btnCond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Button)
+                $btns = $ctl.FindAll($TS::Descendants, $btnCond)
+
+                if ($btns.Count -gt $Index) {
+                    $b = $btns.Item($Index)
+                    $en = $false
+                    try { $en = $b.Current.IsEnabled } catch { }
+
+                    $okState = $false
+                    if ($State -eq 'Any') { $okState = $true }
+                    elseif ($State -eq 'Enabled' -and $en) { $okState = $true }
+                    elseif ($State -eq 'Disabled' -and -not $en) { $okState = $true }
+
+                    if ($okState) { return $b }
+                }
+            }
+        } catch { }
+
+        Start-Sleep -Milliseconds 800
+    } while ((Get-Date) -lt $deadline)
+
+    return $null
+}
+
 function Invoke-Element {
     param([System.Windows.Automation.AutomationElement]$Element)
 
@@ -438,6 +485,7 @@ try {
     Close-ModalDialogs -Root $win
 
     # --- загрузка списка уязвимостей
+    # Кнопки опознаются по классу контейнера: у них нет текстовых подписей.
     $defs = @($jobData.Definitions)
     foreach ($def in $defs) {
         if (-not $def) { continue }
@@ -447,14 +495,11 @@ try {
         }
 
         Write-Log ("Загрузка списка уязвимостей: {0}" -f (Split-Path $def -Leaf))
-        $loadBtn = Find-Element -Root $win `
-            -NamePattern '(?i)(загруз|добав|обзор|выбрать|импорт|открыть).*(уязвим|список|определ|файл)|^(Загрузить|Обзор|Добавить)$' `
-            -TypeName 'Button' -EnabledOnly -TimeoutSec 15
 
+        $loadBtn = Find-ControlButton -Root $win -ControlClass 'FileOpenControl' -Index 0 -State Enabled -TimeoutSec 30
         if (-not $loadBtn) {
-            Write-Log 'Кнопка загрузки списка уязвимостей не найдена' 'WARN'
-            Write-Tree -Caption 'после попытки найти кнопку загрузки' -Root $win
-            continue
+            Write-Tree -Caption 'нет FileOpenControl' -Root $win
+            throw 'кнопка выбора файла уязвимостей не найдена'
         }
 
         [void](Invoke-Element -Element $loadBtn)
@@ -462,87 +507,82 @@ try {
 
         $dlg = Get-FileDialog -TimeoutSec 30
         if (-not $dlg) {
-            Write-Log 'Диалог выбора файла не открылся' 'WARN'
-            continue
+            throw 'диалог выбора файла не открылся'
         }
         Write-Log 'Диалог выбора файла открыт'
         [void](Set-FileDialogPath -DialogRoot $dlg -Path $def)
-        Write-Log 'Файл передан, ожидаю разбора списка...'
-        Start-Sleep -Seconds 20
+
+        # список разобран, когда становится активной кнопка запуска
+        Write-Log '  ожидаю разбора списка...'
+        $startBtn = Find-ControlButton -Root $win -ControlClass 'StartStopControl' -Index 0 -State Enabled -TimeoutSec 600
+        if (-not $startBtn) {
+            Write-Tree -Caption 'кнопка запуска не активировалась' -Root $win
+            throw 'после загрузки списка кнопка запуска не активировалась'
+        }
+        Write-Log '  список разобран'
     }
 
-    # --- запуск сканирования
-    Write-Log 'Поиск кнопки запуска проверки...'
-    $scanBtn = Find-Element -Root $win `
-        -NamePattern '(?i)^(сканир|провер|запустить|начать|старт|анализ)' `
-        -TypeName 'Button' -EnabledOnly -TimeoutSec 60
-
-    if (-not $scanBtn) {
-        $scanBtn = Find-Element -Root $win `
-            -NamePattern '(?i)(сканир|провер|запустить|начать|анализ)' `
-            -TypeName 'Button' -EnabledOnly -TimeoutSec 15
-    }
-
-    if (-not $scanBtn) {
-        Write-Log 'Кнопка запуска проверки не найдена' 'ERR'
+    # --- запуск проверки
+    Write-Log 'Запуск проверки...'
+    $startBtn = Find-ControlButton -Root $win -ControlClass 'StartStopControl' -Index 0 -State Enabled -TimeoutSec 60
+    if (-not $startBtn) {
         Write-Tree -Caption 'перед запуском проверки' -Root $win
-        Set-Status 'FAILED: scan button not found'
-        exit 5
+        throw 'кнопка запуска проверки недоступна'
     }
 
-    [void](Invoke-Element -Element $scanBtn)
+    [void](Invoke-Element -Element $startBtn)
     Write-Log 'Проверка запущена'
 
-    # --- ожидание окончания: кнопка сохранения отчёта становится доступной
-    $savePattern = '(?i)(сохран|экспорт|отчет|отчёт|html|report)'
-    $deadline = (Get-Date).AddMinutes($timeoutMin)
-    $ready = $false
-
-    while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Seconds 15
-        $saveBtn = Find-Element -Root $win -NamePattern $savePattern -TypeName 'Button' -EnabledOnly -TimeoutSec 3
-        if ($saveBtn) {
-            $ready = $true
-            Write-Log 'Кнопка сохранения отчёта активна — проверка завершена'
-            break
-        }
-        Write-Log '  проверка продолжается...'
+    # убеждаемся, что проверка действительно пошла: кнопка старта гаснет
+    $started = Find-ControlButton -Root $win -ControlClass 'StartStopControl' -Index 0 -State Disabled -TimeoutSec 120
+    if (-not $started) {
+        Write-Log '  кнопка старта не погасла — проверка могла не начаться' 'WARN'
     }
 
-    if (-not $ready) {
-        Write-Log ("Проверка не завершилась за {0} мин" -f $timeoutMin) 'ERR'
+    # --- ожидание окончания: кнопка старта снова активна
+    Write-Log ("Ожидание завершения проверки (до {0} мин)..." -f $timeoutMin)
+    $deadline = (Get-Date).AddMinutes($timeoutMin)
+    $finished = $false
+
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Get-Process -Id $proc.Id -ErrorAction SilentlyContinue)) {
+            throw 'ScanOVAL закрылся во время проверки'
+        }
+
+        $b = Find-ControlButton -Root $win -ControlClass 'StartStopControl' -Index 0 -State Enabled -TimeoutSec 5
+        if ($b) {
+            $finished = $true
+            Write-Log 'Проверка завершена'
+            break
+        }
+        Start-Sleep -Seconds 10
+    }
+
+    if (-not $finished) {
         Write-Tree -Caption 'по таймауту' -Root $win
-        Set-Status 'FAILED: scan timeout'
-        exit 6
+        throw ("проверка не завершилась за {0} мин" -f $timeoutMin)
     }
 
     Write-Tree -Caption 'после завершения проверки' -Root $win
 
     # --- сохранение HTML
     Write-Log 'Сохранение HTML-отчёта...'
-    $saveBtn = Find-Element -Root $win -NamePattern '(?i)(сохран|экспорт|отчет|отчёт|html)' -TypeName 'Button' -EnabledOnly -TimeoutSec 20
+    $saveBtn = Find-ControlButton -Root $win -ControlClass 'OpenSaveReportControl' -Index 0 -State Enabled -TimeoutSec 60
     if (-not $saveBtn) {
-        Write-Log 'Кнопка сохранения не найдена' 'ERR'
-        Set-Status 'FAILED: save button not found'
-        exit 7
+        Write-Tree -Caption 'нет кнопки отчёта' -Root $win
+        throw 'кнопка сохранения отчёта недоступна'
     }
 
     [void](Invoke-Element -Element $saveBtn)
     Start-Sleep -Seconds 2
-
-    # возможен промежуточный диалог выбора формата
-    $formatBtn = Find-Element -Root $win -NamePattern '(?i)^(html|отчет в html|сохранить в html)' -TypeName 'Button' -TimeoutSec 5
-    if ($formatBtn) {
-        [void](Invoke-Element -Element $formatBtn)
-        Start-Sleep -Seconds 2
-    }
 
     $dlg = Get-FileDialog -TimeoutSec 30
     if ($dlg) {
         Write-Log 'Диалог сохранения открыт'
         [void](Set-FileDialogPath -DialogRoot $dlg -Path $reportPath)
     } else {
-        Write-Log 'Диалог сохранения не открылся' 'WARN'
+        Write-Tree -Caption 'после нажатия кнопки отчёта' -Root $win
+        throw 'диалог сохранения отчёта не открылся'
     }
 
     # --- проверка результата
