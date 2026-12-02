@@ -1,0 +1,554 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Агент сканирования ScanOVAL. Запускается на каждом АРМ.
+
+.DESCRIPTION
+    ScanOVAL не имеет командной строки, поэтому агент:
+      1. запускает ScanOVAL.exe;
+      2. находит окно и управляет им через UI Automation;
+      3. загружает список уязвимостей, запускает проверку;
+      4. сохраняет HTML-отчёт в OutDir;
+      5. пишет статус в status.txt и подробный лог в runner.log.
+
+    Все шаги пишут снимок дерева UI Automation в лог — по нему легко
+    поправить шаблоны, если версия ScanOVAL отличается.
+
+.PARAMETER Job
+    Путь к job.json, подготовленному Start-OvalFleet.ps1.
+
+.PARAMETER Calibrate
+    Только запустить ScanOVAL, снять дерево UI и выйти. Для первого прогона.
+
+.EXAMPLE
+    powershell.exe -ExecutionPolicy Bypass -File OvalRunner.ps1 -Job C:\ScanOVAL\job.json
+
+.EXAMPLE
+    powershell.exe -ExecutionPolicy Bypass -File OvalRunner.ps1 -Calibrate
+#>
+[CmdletBinding()]
+param(
+    [string]$Job,
+    [switch]$Calibrate,
+    [string]$ExePath
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Off
+
+#region ---------------------------------------------------------------- журнал
+
+$script:LogPath   = $null
+$script:OutDir    = $null
+$script:StatusPath = $null
+
+function Write-Log {
+    param([string]$Message, [string]$Level = 'INFO')
+    $line = '[{0}][{1,-4}] {2}' -f (Get-Date).ToString('HH:mm:ss'), $Level, $Message
+    Write-Host $line
+    if ($script:LogPath) {
+        try { Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8 } catch { }
+    }
+}
+
+function Set-Status {
+    param([string]$Value)
+    if ($script:StatusPath) {
+        try { Set-Content -LiteralPath $script:StatusPath -Value $Value -Encoding UTF8 } catch { }
+    }
+}
+
+#endregion
+
+#region ------------------------------------------------------- UI Automation
+
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+$AE = [System.Windows.Automation.AutomationElement]
+$TS = [System.Windows.Automation.TreeScope]
+$CT = [System.Windows.Automation.ControlType]
+
+function Get-Tree {
+    param(
+        [System.Windows.Automation.AutomationElement]$Root,
+        [int]$MaxDepth = 6
+    )
+    $result = New-Object System.Collections.ArrayList
+
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+
+    function Walk([System.Windows.Automation.AutomationElement]$el, [int]$depth) {
+        if ($depth -gt $MaxDepth) { return }
+        $name = ''
+        $ct   = ''
+        $aid  = ''
+        $cls  = ''
+        $en   = $false
+        try { $name = $el.Current.Name } catch { }
+        try { $ct   = $el.Current.ControlType.ProgrammaticName } catch { }
+        try { $aid  = $el.Current.AutomationId } catch { }
+        try { $cls  = $el.Current.ClassName } catch { }
+        try { $en   = $el.Current.IsEnabled } catch { }
+
+        [void]$result.Add([pscustomobject]@{
+            Depth = $depth
+            Name  = $name
+            Type  = ($ct -replace 'ControlType\.', '')
+            AutoId= $aid
+            Class = $cls
+            Enabled = $en
+            Element = $el
+        })
+
+        $child = $walker.GetFirstChild($el)
+        while ($child) {
+            Walk $child ($depth + 1)
+            try { $child = $walker.GetNextSibling($child) } catch { break }
+        }
+    }
+
+    Walk $Root 0
+    return $result
+}
+
+function Write-Tree {
+    param([string]$Caption, [System.Windows.Automation.AutomationElement]$Root)
+    Write-Log "--- дерево UI: $Caption ---"
+    try {
+        $nodes = Get-Tree -Root $Root -MaxDepth 7
+        foreach ($n in $nodes) {
+            $pad = '  ' * $n.Depth
+            $line = '{0}[{1}] "{2}" id={3} cls={4} enabled={5}' -f $pad, $n.Type, $n.Name, $n.AutoId, $n.Class, $n.Enabled
+            if ($script:LogPath) { Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8 }
+        }
+        Write-Log ("  элементов: {0}" -f $nodes.Count)
+    } catch {
+        Write-Log ("  не удалось снять дерево: {0}" -f $_.Exception.Message) 'WARN'
+    }
+}
+
+function Find-Element {
+    param(
+        [System.Windows.Automation.AutomationElement]$Root,
+        [string]$NamePattern,
+        [string]$TypeName,
+        [switch]$EnabledOnly,
+        [int]$TimeoutSec = 20
+    )
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    do {
+        try {
+            $nodes = Get-Tree -Root $Root -MaxDepth 8
+            foreach ($n in $nodes) {
+                if ($TypeName -and $n.Type -ne $TypeName) { continue }
+                if ($EnabledOnly -and -not $n.Enabled) { continue }
+                if ($NamePattern -and ($n.Name -notmatch $NamePattern)) { continue }
+                return $n.Element
+            }
+        } catch { }
+
+        Start-Sleep -Milliseconds 700
+    } while ((Get-Date) -lt $deadline)
+
+    return $null
+}
+
+function Invoke-Element {
+    param([System.Windows.Automation.AutomationElement]$Element)
+
+    if (-not $Element) { return $false }
+
+    # 1) InvokePattern
+    try {
+        $p = $Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+        $p.Invoke()
+        return $true
+    } catch { }
+
+    # 2) SelectionItemPattern
+    try {
+        $p = $Element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+        $p.Select()
+        return $true
+    } catch { }
+
+    # 3) фокус + Enter
+    try {
+        $Element.SetFocus()
+        Start-Sleep -Milliseconds 200
+        [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+        return $true
+    } catch { }
+
+    return $false
+}
+
+function Wait-Window {
+    param([int]$ProcessId, [int]$TimeoutSec = 90)
+
+    $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $ProcessId)
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $win = $AE::RootElement.FindFirst($TS::Children, $cond)
+            if ($win) { return $win }
+        } catch { }
+        Start-Sleep -Milliseconds 500
+    }
+    return $null
+}
+
+function Close-ModalDialogs {
+    param([System.Windows.Automation.AutomationElement]$Root)
+
+    $patterns = '^(ОК|Ok|OK|Да|Принять|Согласен|Продолжить|Закрыть|Close)$'
+    for ($i = 0; $i -lt 3; $i++) {
+        $btn = Find-Element -Root $Root -NamePattern $patterns -TypeName 'Button' -EnabledOnly -TimeoutSec 3
+        if (-not $btn) { break }
+        Write-Log '  закрываю модальное окно'
+        [void](Invoke-Element -Element $btn)
+        Start-Sleep -Seconds 1
+    }
+}
+
+function Set-FileDialogPath {
+    param(
+        [System.Windows.Automation.AutomationElement]$DialogRoot,
+        [string]$Path
+    )
+
+    # поле «Имя файла» — обычно Edit с AutomationId 1148
+    $edit = $null
+    try {
+        $nodes = Get-Tree -Root $DialogRoot -MaxDepth 8
+        $edit = ($nodes | Where-Object { $_.Type -eq 'Edit' -and $_.AutoId -eq '1148' } | Select-Object -First 1).Element
+        if (-not $edit) {
+            $edit = ($nodes | Where-Object { $_.Type -eq 'Edit' -and $_.Name -match 'имя файла|file name' } | Select-Object -First 1).Element
+        }
+        if (-not $edit) {
+            $edit = ($nodes | Where-Object { $_.Type -eq 'Edit' } | Select-Object -Last 1).Element
+        }
+    } catch { }
+
+    if ($edit) {
+        try {
+            $vp = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+            $vp.SetValue($Path)
+            Write-Log ("  путь введён: {0}" -f $Path)
+        } catch {
+            try {
+                $edit.SetFocus()
+                [System.Windows.Forms.SendKeys]::SendWait('^a')
+                [System.Windows.Forms.SendKeys]::SendWait($Path)
+                Write-Log '  путь введён через клавиатуру'
+            } catch {
+                Write-Log ("  не удалось ввести путь: {0}" -f $_.Exception.Message) 'ERR'
+                return $false
+            }
+        }
+    } else {
+        Write-Log '  поле имени файла не найдено — пробую клавиатуру' 'WARN'
+        [System.Windows.Forms.SendKeys]::SendWait($Path)
+    }
+
+    Start-Sleep -Milliseconds 300
+
+    # кнопка подтверждения
+    $ok = Find-Element -Root $DialogRoot -NamePattern '^(Открыть|Сохранить|Open|Save)$' -TypeName 'Button' -TimeoutSec 5
+    if ($ok) {
+        [void](Invoke-Element -Element $ok)
+    } else {
+        [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    }
+    Start-Sleep -Milliseconds 500
+    return $true
+}
+
+function Get-FileDialog {
+    param([int]$TimeoutSec = 20)
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, '#32770')
+            $dlg = $AE::RootElement.FindFirst($TS::Children, $cond)
+            if ($dlg) { return $dlg }
+        } catch { }
+        Start-Sleep -Milliseconds 500
+    }
+    return $null
+}
+
+#endregion
+
+#region ------------------------------------------------------- поиск ScanOVAL
+
+function Get-ScanOvalPath {
+    if ($ExePath -and (Test-Path -LiteralPath $ExePath)) { return $ExePath }
+
+    $candidates = @(
+        (Join-Path $env:ProgramFiles 'ScanOVAL\ScanOVAL.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} 'ScanOVAL\ScanOVAL.exe'),
+        'C:\ScanOVAL\app\ScanOVAL.exe',
+        'C:\ScanOVAL\ScanOVAL.exe'
+    )
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c)) { return $c }
+    }
+
+    # по реестру
+    $keys = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    foreach ($k in $keys) {
+        $item = Get-ItemProperty $k -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -like '*ScanOVAL*' } | Select-Object -First 1
+        if ($item -and $item.InstallLocation) {
+            $p = Join-Path $item.InstallLocation 'ScanOVAL.exe'
+            if (Test-Path -LiteralPath $p) { return $p }
+        }
+    }
+    return $null
+}
+
+#endregion
+
+#region --------------------------------------------------------------- сценарий
+
+# --- калибровка: только снять дерево
+if ($Calibrate) {
+    $script:LogPath = Join-Path $env:TEMP 'scanoval-calibrate.log'
+    Write-Log 'Режим калибровки'
+    $exe = Get-ScanOvalPath
+    if (-not $exe) { Write-Log 'ScanOVAL.exe не найден' 'ERR'; exit 2 }
+    Write-Log ("Запуск: $exe")
+    $proc = Start-Process -FilePath $exe -PassThru
+    $win = Wait-Window -ProcessId $proc.Id -TimeoutSec 120
+    if (-not $win) { Write-Log 'Окно не появилось' 'ERR'; exit 3 }
+    Start-Sleep -Seconds 3
+    Write-Tree -Caption 'главное окно' -Root $win
+    Write-Log ("Лог: $($script:LogPath)")
+    exit 0
+}
+
+if (-not $Job -or -not (Test-Path -LiteralPath $Job)) {
+    Write-Host 'Не указан -Job (job.json) или файл не найден.'
+    exit 2
+}
+
+$jobData = Get-Content -LiteralPath $Job -Raw -Encoding UTF8 | ConvertFrom-Json
+
+$script:OutDir = $jobData.OutDir
+if (-not (Test-Path -LiteralPath $script:OutDir)) {
+    New-Item -ItemType Directory -Force -Path $script:OutDir | Out-Null
+}
+$script:LogPath    = Join-Path $script:OutDir 'runner.log'
+$script:StatusPath = Join-Path $script:OutDir 'status.txt'
+Set-Status 'RUNNING'
+
+$reportPath = Join-Path $script:OutDir $jobData.ReportFile
+$timeoutMin = 90
+if ($jobData.PSObject.Properties['TimeoutMin'] -and $jobData.TimeoutMin) { $timeoutMin = [int]$jobData.TimeoutMin }
+
+Write-Log ('=' * 60)
+Write-Log ("АРМ: {0} (хост {1})" -f $jobData.Arm, $jobData.Computer)
+Write-Log ("Отчёт: {0}" -f $reportPath)
+Write-Log ("Таймаут: {0} мин" -f $timeoutMin)
+
+# сессия: в session 0 GUI не виден
+$sessionId = (Get-Process -Id $PID).SessionId
+Write-Log ("Сессия процесса: {0}" -f $sessionId)
+if ($sessionId -eq 0) {
+    Write-Log 'ВНИМАНИЕ: session 0 — окно ScanOVAL может быть невидимо, UIA не сработает' 'WARN'
+}
+
+$exe = Get-ScanOvalPath
+if (-not $exe) {
+    Write-Log 'ScanOVAL.exe не найден на этом АРМ' 'ERR'
+    Set-Status 'FAILED: ScanOVAL.exe not found'
+    exit 3
+}
+Write-Log ("Исполняемый файл: {0}" -f $exe)
+
+try {
+    # --- запуск
+    Write-Log 'Запуск ScanOVAL...'
+    $proc = Start-Process -FilePath $exe -PassThru
+    $win = Wait-Window -ProcessId $proc.Id -TimeoutSec 120
+    if (-not $win) {
+        Write-Log 'Главное окно не появилось за 120 с' 'ERR'
+        Set-Status 'FAILED: no main window'
+        exit 4
+    }
+    Start-Sleep -Seconds 2
+    Write-Log 'Главное окно найдено'
+    Write-Tree -Caption 'главное окно' -Root $win
+
+    Close-ModalDialogs -Root $win
+
+    # --- загрузка списка уязвимостей
+    $defs = @($jobData.Definitions)
+    foreach ($def in $defs) {
+        if (-not $def) { continue }
+        if (-not (Test-Path -LiteralPath $def)) {
+            Write-Log ("Файл уязвимостей недоступен: {0}" -f $def) 'WARN'
+            continue
+        }
+
+        Write-Log ("Загрузка списка уязвимостей: {0}" -f (Split-Path $def -Leaf))
+        $loadBtn = Find-Element -Root $win `
+            -NamePattern '(?i)(загруз|добав|обзор|выбрать|импорт|открыть).*(уязвим|список|определ|файл)|^(Загрузить|Обзор|Добавить)$' `
+            -TypeName 'Button' -EnabledOnly -TimeoutSec 15
+
+        if (-not $loadBtn) {
+            Write-Log 'Кнопка загрузки списка уязвимостей не найдена' 'WARN'
+            Write-Tree -Caption 'после попытки найти кнопку загрузки' -Root $win
+            continue
+        }
+
+        [void](Invoke-Element -Element $loadBtn)
+        Start-Sleep -Seconds 2
+
+        $dlg = Get-FileDialog -TimeoutSec 30
+        if (-not $dlg) {
+            Write-Log 'Диалог выбора файла не открылся' 'WARN'
+            continue
+        }
+        Write-Log 'Диалог выбора файла открыт'
+        [void](Set-FileDialogPath -DialogRoot $dlg -Path $def)
+        Write-Log 'Файл передан, ожидаю разбора списка...'
+        Start-Sleep -Seconds 20
+    }
+
+    # --- запуск сканирования
+    Write-Log 'Поиск кнопки запуска проверки...'
+    $scanBtn = Find-Element -Root $win `
+        -NamePattern '(?i)^(сканир|провер|запустить|начать|старт|анализ)' `
+        -TypeName 'Button' -EnabledOnly -TimeoutSec 60
+
+    if (-not $scanBtn) {
+        $scanBtn = Find-Element -Root $win `
+            -NamePattern '(?i)(сканир|провер|запустить|начать|анализ)' `
+            -TypeName 'Button' -EnabledOnly -TimeoutSec 15
+    }
+
+    if (-not $scanBtn) {
+        Write-Log 'Кнопка запуска проверки не найдена' 'ERR'
+        Write-Tree -Caption 'перед запуском проверки' -Root $win
+        Set-Status 'FAILED: scan button not found'
+        exit 5
+    }
+
+    [void](Invoke-Element -Element $scanBtn)
+    Write-Log 'Проверка запущена'
+
+    # --- ожидание окончания: кнопка сохранения отчёта становится доступной
+    $savePattern = '(?i)(сохран|экспорт|отчет|отчёт|html|report)'
+    $deadline = (Get-Date).AddMinutes($timeoutMin)
+    $ready = $false
+
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 15
+        $saveBtn = Find-Element -Root $win -NamePattern $savePattern -TypeName 'Button' -EnabledOnly -TimeoutSec 3
+        if ($saveBtn) {
+            $ready = $true
+            Write-Log 'Кнопка сохранения отчёта активна — проверка завершена'
+            break
+        }
+        Write-Log '  проверка продолжается...'
+    }
+
+    if (-not $ready) {
+        Write-Log ("Проверка не завершилась за {0} мин" -f $timeoutMin) 'ERR'
+        Write-Tree -Caption 'по таймауту' -Root $win
+        Set-Status 'FAILED: scan timeout'
+        exit 6
+    }
+
+    Write-Tree -Caption 'после завершения проверки' -Root $win
+
+    # --- сохранение HTML
+    Write-Log 'Сохранение HTML-отчёта...'
+    $saveBtn = Find-Element -Root $win -NamePattern '(?i)(сохран|экспорт|отчет|отчёт|html)' -TypeName 'Button' -EnabledOnly -TimeoutSec 20
+    if (-not $saveBtn) {
+        Write-Log 'Кнопка сохранения не найдена' 'ERR'
+        Set-Status 'FAILED: save button not found'
+        exit 7
+    }
+
+    [void](Invoke-Element -Element $saveBtn)
+    Start-Sleep -Seconds 2
+
+    # возможен промежуточный диалог выбора формата
+    $formatBtn = Find-Element -Root $win -NamePattern '(?i)^(html|отчет в html|сохранить в html)' -TypeName 'Button' -TimeoutSec 5
+    if ($formatBtn) {
+        [void](Invoke-Element -Element $formatBtn)
+        Start-Sleep -Seconds 2
+    }
+
+    $dlg = Get-FileDialog -TimeoutSec 30
+    if ($dlg) {
+        Write-Log 'Диалог сохранения открыт'
+        [void](Set-FileDialogPath -DialogRoot $dlg -Path $reportPath)
+    } else {
+        Write-Log 'Диалог сохранения не открылся' 'WARN'
+    }
+
+    # --- проверка результата
+    $okDeadline = (Get-Date).AddMinutes(5)
+    while ((Get-Date) -lt $okDeadline) {
+        if (Test-Path -LiteralPath $reportPath) {
+            $size = (Get-Item -LiteralPath $reportPath).Length
+            if ($size -gt 1024) {
+                Write-Log ("Отчёт сохранён: {0} ({1:N0} КБ)" -f $reportPath, ($size / 1KB)) 'OK'
+                Set-Status 'OK'
+                break
+            }
+        }
+        Start-Sleep -Seconds 3
+    }
+
+    if (-not (Test-Path -LiteralPath $reportPath)) {
+        # иногда программа дописывает расширение сама
+        $alt = Get-ChildItem -LiteralPath $script:OutDir -Filter '*.html' -File -ErrorAction SilentlyContinue |
+               Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($alt) {
+            Write-Log ("Найден отчёт с другим именем: {0} — переименовываю" -f $alt.Name) 'WARN'
+            Move-Item -LiteralPath $alt.FullName -Destination $reportPath -Force
+            Set-Status 'OK'
+        } else {
+            Write-Log 'HTML-отчёт не создан' 'ERR'
+            Set-Status 'FAILED: report not created'
+            exit 8
+        }
+    }
+
+} catch {
+    Write-Log ("Исключение: {0}" -f $_.Exception.Message) 'ERR'
+    Write-Log ($_.ScriptStackTrace)
+    Set-Status ('FAILED: ' + $_.Exception.Message)
+    exit 9
+} finally {
+    # закрываем ScanOVAL
+    try {
+        $p = Get-Process -Name 'ScanOVAL' -ErrorAction SilentlyContinue
+        if ($p) {
+            foreach ($x in $p) {
+                if ($x.MainWindowHandle -ne 0) {
+                    try { [void]$x.CloseMainWindow() } catch { }
+                }
+            }
+            Start-Sleep -Seconds 3
+            Get-Process -Name 'ScanOVAL' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
+    } catch { }
+}
+
+Write-Log 'Агент завершил работу'
+exit 0

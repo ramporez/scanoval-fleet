@@ -1,0 +1,1321 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Массовый анализ защищённости АРМ средством ScanOVAL (ФСТЭК России).
+
+.DESCRIPTION
+    Автоматизирует полный цикл работ по приказу Минздрава:
+      1. подготовка общей папки (MSI + список уязвимостей + агент);
+      2. раскатка на список АРМ;
+      3. установка ScanOVAL;
+      4. запуск сканирования в интерактивной сессии каждого АРМ;
+      5. сбор HTML-отчётов;
+      6. упаковка по требованиям приказа: «<учреждение>. <ИСПДн>. АРМ №N.zip» -> «<учреждение>.zip».
+
+    ScanOVAL не имеет командной строки (WPF-приложение, требует администратора),
+    поэтому сканирование выполняется агентом OvalRunner.ps1, который запускает
+    программу в сессии пользователя и управляет её окном через UI Automation.
+
+.PARAMETER SourceDir
+    Папка, где лежат scanoval.msi и AllForFSTEC_*.xml. По умолчанию — папка скрипта.
+
+.PARAMETER ArmListPath
+    Список АРМ: .xlsx, .csv или .txt. Нужны колонки «№ АРМ» и «ПК» (имя хоста).
+    Если колонки с хостом нет, имя собирается по шаблону -NamePattern.
+
+.PARAMETER StageShare
+    Общая папка для дистрибутива, например \\srv\Distr\ScanOVAL.
+
+.PARAMETER CollectDir
+    Локальная папка, куда собираются HTML-отчёты.
+
+.PARAMETER Transport
+    PsExec - запуск через «psexec -i -s»: GUI виден, пароли не нужны. Рекомендуется.
+    WinRM  - задача планировщика под вошедшим пользователем (LogonType Interactive).
+    Auto   - PsExec, если найден, иначе WinRM.
+    Gpo    - только сгенерировать файлы и инструкцию для GPO.
+
+.EXAMPLE
+    .\Start-OvalFleet.ps1
+    Интерактивный мастер: спросит всё необходимое.
+
+.EXAMPLE
+    .\Start-OvalFleet.ps1 -SkipWizard -ArmListPath .\АРМы.csv -Transport PsExec `
+        -StageShare \\srv\Distr\ScanOVAL -CollectDir .\out
+#>
+[CmdletBinding()]
+param(
+    [string]        $SourceDir,
+    [string]        $ArmListPath,
+    [string]        $StageShare,
+    [string]        $CollectDir,
+    [string]        $ReportNameTemplate = '{org}. {ispdn}. АРМ №{arm}',
+    [string]        $ArchiveName        = '{org}',
+    [string]        $OrgName            = '',
+    [string]        $RemoteWorkDir      = 'C:\ScanOVAL',
+    [ValidateSet('Auto','PsExec','WinRM','Gpo')]
+    [string]        $Transport          = 'Auto',
+    [ValidateSet('Msi','Portable')]
+    [string]        $InstallMode        = 'Msi',
+    [string]        $PsExecPath,
+    [System.Management.Automation.PSCredential] $Credential,
+    [int]           $ScanTimeoutMin     = 90,
+    [int]           $MaxParallel        = 1,
+    [string]        $NamePattern        = 'ARM[-_ ]?{0}',
+    [switch]        $UseAD,
+    [switch]        $XmlFromShare,
+    [switch]        $SkipWizard,
+    [switch]        $DryRun,
+    [switch]        $CollectOnly,
+    [switch]        $PackageOnly
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Off
+
+#region ---------------------------------------------------------------- утилиты
+
+$script:Cfg = @{
+    SourceDir       = $SourceDir
+    ArmListPath     = $ArmListPath
+    StageShare      = $StageShare
+    CollectDir      = $CollectDir
+    RemoteWorkDir   = $RemoteWorkDir
+    ReportTemplate  = $ReportNameTemplate
+    ArchiveName     = $ArchiveName
+    OrgName         = $OrgName
+    Transport       = $Transport
+    InstallMode     = $InstallMode
+    PsExecPath      = $PsExecPath
+    Credential      = $Credential
+    TimeoutMin      = $ScanTimeoutMin
+    MaxParallel     = $MaxParallel
+    NamePattern     = $NamePattern
+    UseAD           = [bool]$UseAD
+    XmlFromShare    = [bool]$XmlFromShare
+    DryRun          = [bool]$DryRun
+}
+
+$script:LogFile = $null
+$script:State   = @{}   # результаты по каждому АРМ
+
+function Write-Log {
+    param(
+        [Parameter(Mandatory)][string]$Message,
+        [ValidateSet('INFO','WARN','ERR','OK','STEP')][string]$Level = 'INFO'
+    )
+    $color = @{ INFO='Gray'; WARN='Yellow'; ERR='Red'; OK='Green'; STEP='Cyan' }[$Level]
+    $line  = '[{0}][{1,-4}] {2}' -f (Get-Date).ToString('HH:mm:ss'), $Level, $Message
+    Write-Host $line -ForegroundColor $color
+    if ($script:LogFile) {
+        try { Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8 } catch { }
+    }
+}
+
+function Write-Step {
+    param([string]$Title)
+    Write-Host ''
+    Write-Host ('=' * 74) -ForegroundColor DarkCyan
+    Write-Host "  $Title" -ForegroundColor Cyan
+    Write-Host ('=' * 74) -ForegroundColor DarkCyan
+    if ($script:LogFile) {
+        try { Add-Content -LiteralPath $script:LogFile -Value "`r`n=== $Title ===" -Encoding UTF8 } catch { }
+    }
+}
+
+function Read-Answer {
+    param(
+        [Parameter(Mandatory)][string]$Prompt,
+        [string]$Default,
+        [switch]$Secret,
+        [switch]$Required
+    )
+    while ($true) {
+        $suffix = ''
+        if ($Default) { $suffix = " [$Default]" }
+        Write-Host ("  {0}{1}: " -f $Prompt, $suffix) -NoNewline -ForegroundColor White
+
+        if ($Secret) {
+            $ss = Read-Host -AsSecureString
+            if ($ss.Length -eq 0 -and -not $Required) { return $null }
+            return $ss
+        }
+
+        $answer = Read-Host
+        if ([string]::IsNullOrWhiteSpace($answer)) {
+            if ($Default) { return $Default }
+            if (-not $Required) { return '' }
+            Write-Host '    Значение обязательно.' -ForegroundColor Yellow
+            continue
+        }
+        return $answer.Trim()
+    }
+}
+
+function Confirm-Action {
+    param([string]$Prompt, [bool]$DefaultYes = $true)
+    $hint = 'y/n'
+    if ($DefaultYes) { $hint = 'Y/n' } else { $hint = 'y/N' }
+    Write-Host ("  {0} [{1}]: " -f $Prompt, $hint) -NoNewline -ForegroundColor White
+    $a = Read-Host
+    if ([string]::IsNullOrWhiteSpace($a)) { return $DefaultYes }
+    return ($a -match '^[YyДд]')
+}
+
+function Test-TcpPort {
+    param([string]$Computer, [int]$Port, [int]$TimeoutMs = 1500)
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $client.BeginConnect($Computer, $Port, $null, $null)
+        if ($iar.AsyncWaitHandle.WaitOne($TimeoutMs, $false) -and $client.Connected) {
+            $client.EndConnect($iar)
+            return $true
+        }
+        return $false
+    } catch {
+        return $false
+    } finally {
+        $client.Close()
+    }
+}
+
+function Get-SafeFileName {
+    param([string]$Name)
+    $bad = [System.IO.Path]::GetInvalidFileNameChars()
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $Name.ToCharArray()) {
+        if ($bad -contains $ch) { [void]$sb.Append('_') } else { [void]$sb.Append($ch) }
+    }
+    return $sb.ToString().Trim()
+}
+
+function Expand-Name {
+    <#
+        Подставляет в шаблон имя учреждения, ИСПДн и номер АРМ.
+        Токены: {org}, {ispdn}, {arm} (и {0} для совместимости).
+        По инструкции имя отчёта: «ГБУЗ НО «учреждение». ИСПДн. АРМ №N».
+    #>
+    param(
+        [string]$Template,
+        [pscustomobject]$Arm
+    )
+
+    $org   = ''
+    if ($script:Cfg.OrgName) { $org = $script:Cfg.OrgName }
+
+    $ispdn = ''
+    if ($Arm -and $Arm.PSObject.Properties['Ispdn'] -and $Arm.Ispdn) { $ispdn = [string]$Arm.Ispdn }
+
+    $num = ''
+    if ($Arm) { $num = [string]$Arm.Arm }
+
+    $out = $Template
+    $out = $out.Replace('{org}',   $org)
+    $out = $out.Replace('{ispdn}', $ispdn)
+    $out = $out.Replace('{arm}',   $num)
+    $out = $out.Replace('{0}',     $num)
+
+    # пустая часть не должна оставлять двойных точек и пробелов
+    $out = $out -replace '\.\s*\.', '.'
+    $out = $out -replace '\s{2,}', ' '
+    return $out.Trim(' ', '.')
+}
+
+function Get-ReportStats {
+    <#
+        Достаёт из HTML-отчёта ScanOVAL идентификаторы уязвимостей BDU.
+        Нужно для сводки и акта: сколько и каких уязвимостей на АРМ.
+    #>
+    param([string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return [pscustomobject]@{ Count = 0; Ids = @() }
+    }
+    try {
+        $text = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+        $ids = [regex]::Matches($text, 'BDU:\d{4}-\d{4,5}') |
+               ForEach-Object { $_.Value.ToUpper() } |
+               Sort-Object -Unique
+        return [pscustomobject]@{ Count = @($ids).Count; Ids = @($ids) }
+    } catch {
+        return [pscustomobject]@{ Count = 0; Ids = @() }
+    }
+}
+
+function ConvertTo-RtfText {
+    param([string]$Text)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $Text.ToCharArray()) {
+        $code = [int]$ch
+        if ($ch -eq '\') { [void]$sb.Append('\\') }
+        elseif ($ch -eq '{') { [void]$sb.Append('\{') }
+        elseif ($ch -eq '}') { [void]$sb.Append('\}') }
+        elseif ($code -lt 128) { [void]$sb.Append($ch) }
+        else { [void]$sb.Append('\u' + $code + '?') }
+    }
+    return $sb.ToString()
+}
+
+#endregion
+
+#region ------------------------------------------------------------ конфигурация
+
+function Resolve-Configuration {
+    Write-Step 'Настройка'
+
+    # --- папка с дистрибутивом
+    if (-not $script:Cfg.SourceDir) {
+        $script:Cfg.SourceDir = $PSScriptRoot
+    }
+    if (-not (Test-Path -LiteralPath $script:Cfg.SourceDir)) {
+        throw "Папка с дистрибутивом не найдена: $($script:Cfg.SourceDir)"
+    }
+
+    # ищем msi и xml, если лежат во вложенной папке scanoval
+    $probeDirs = @($script:Cfg.SourceDir, (Join-Path $script:Cfg.SourceDir 'scanoval'))
+    foreach ($d in $probeDirs) {
+        if (-not (Test-Path -LiteralPath $d)) { continue }
+        if (-not $script:MsiPath) {
+            $m = Get-ChildItem -LiteralPath $d -Filter '*.msi' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($m) { $script:MsiPath = $m.FullName }
+        }
+        if (-not $script:DefFiles -or $script:DefFiles.Count -eq 0) {
+            $x = @(Get-ChildItem -LiteralPath $d -Filter 'AllForFSTEC*.xml' -File -ErrorAction SilentlyContinue)
+            if ($x.Count -gt 0) { $script:DefFiles = $x.FullName }
+        }
+    }
+
+    if (-not $script:MsiPath -and $script:Cfg.InstallMode -eq 'Msi') {
+        throw "В папке $($script:Cfg.SourceDir) не найден scanoval.msi"
+    }
+    if (-not $script:DefFiles -or $script:DefFiles.Count -eq 0) {
+        Write-Log 'Не найден список уязвимостей AllForFSTEC*.xml — укажи его вручную.' 'WARN'
+        $p = Read-Answer -Prompt 'Путь к XML со списком уязвимостей' -Required
+        $script:DefFiles = @($p)
+    }
+
+    Write-Log ("Дистрибутив : " + $script:MsiPath) 'OK'
+    foreach ($f in $script:DefFiles) {
+        Write-Log ("Уязвимости  : {0} ({1:N1} МБ)" -f (Split-Path $f -Leaf), ((Get-Item $f).Length / 1MB)) 'OK'
+    }
+
+    # --- список АРМ
+    if (-not $script:Cfg.ArmListPath) {
+        $cand = Get-ChildItem -Path (Join-Path $script:Cfg.SourceDir '*') -Include '*.xlsx','*.csv','*.txt' -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match 'АРМ|arm' } | Select-Object -First 1
+        if ($cand) { $script:Cfg.ArmListPath = $cand.FullName }
+    }
+    if (-not $script:Cfg.ArmListPath -and -not $script:Cfg.UseAD) {
+        $script:Cfg.ArmListPath = Read-Answer -Prompt 'Путь к списку АРМ (.xlsx/.csv/.txt)' -Required
+    }
+
+    # --- общая папка
+    if (-not $script:Cfg.StageShare) {
+        $script:Cfg.StageShare = Read-Answer -Prompt 'Общая папка для дистрибутива (UNC)' -Required
+    }
+    if ($script:Cfg.StageShare -notmatch '^\\\\') {
+        Write-Log "StageShare не похож на UNC-путь: $($script:Cfg.StageShare)" 'WARN'
+    }
+
+    # --- папка сбора
+    if (-not $script:Cfg.CollectDir) {
+        $script:Cfg.CollectDir = Join-Path $PSScriptRoot ('out\' + (Get-Date -Format 'yyyy-MM-dd_HHmm'))
+    }
+    if (-not (Test-Path -LiteralPath $script:Cfg.CollectDir)) {
+        New-Item -ItemType Directory -Force -Path $script:Cfg.CollectDir | Out-Null
+    }
+    $script:LogFile = Join-Path $script:Cfg.CollectDir 'fleet.log'
+    Write-Log ("Сбор отчётов: " + $script:Cfg.CollectDir) 'OK'
+
+    # --- транспорт
+    if ($script:Cfg.Transport -eq 'Auto') {
+        if (Find-PsExec) {
+            $script:Cfg.Transport = 'PsExec'
+        } elseif (Get-Command 'Invoke-Command' -ErrorAction SilentlyContinue) {
+            $script:Cfg.Transport = 'WinRM'
+        } else {
+            $script:Cfg.Transport = 'PsExec'
+        }
+    }
+    Write-Log ("Транспорт   : " + $script:Cfg.Transport) 'OK'
+
+    # --- учётные данные
+    if (-not $script:Cfg.Credential -and -not $script:Cfg.DryRun -and -not $PackageOnly -and -not $CollectOnly) {
+        $dom = $env:USERDOMAIN
+        $usr = $env:USERNAME
+        if (Confirm-Action -Prompt "Использовать текущие учётные данные ($dom\$usr) для доступа к АРМ?" -DefaultYes $true) {
+            # работаем от текущего пользователя, явные креды не нужны
+        } else {
+            $u = Read-Answer -Prompt 'Домен\пользователь (админ на АРМ)' -Required
+            $p = Read-Answer -Prompt 'Пароль' -Secret -Required
+            $script:Cfg.Credential = New-Object System.Management.Automation.PSCredential($u, $p)
+        }
+    }
+}
+
+function Find-PsExec {
+    if ($script:Cfg.PsExecPath -and (Test-Path -LiteralPath $script:Cfg.PsExecPath)) {
+        return $script:Cfg.PsExecPath
+    }
+    $candidates = @(
+        (Join-Path $PSScriptRoot 'PsExec.exe'),
+        (Join-Path $PSScriptRoot 'tools\PsExec.exe'),
+        (Join-Path $env:SystemRoot 'System32\PsExec.exe'),
+        'C:\Sysinternals\PsExec.exe',
+        'C:\Tools\PsExec.exe'
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c) { $script:Cfg.PsExecPath = $c; return $c }
+    }
+    $cmd = Get-Command 'PsExec.exe' -ErrorAction SilentlyContinue
+    if ($cmd) { $script:Cfg.PsExecPath = $cmd.Source; return $cmd.Source }
+    return $null
+}
+
+#endregion
+
+#region ------------------------------------------------------------- список АРМ
+
+function ConvertFrom-ArmXlsx {
+    <#
+        Читает первый лист .xlsx без Excel и COM:
+        xlsx — это zip, внутри xl/sharedStrings.xml и xl/worksheets/sheet1.xml.
+        Возвращает массив строк, каждая строка — массив строк по колонкам.
+    #>
+    param([string]$Path)
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
+
+    # читаем копию: исходник может быть занят синхронизацией или открыт в Excel
+    $tempCopy = Join-Path $env:TEMP ('armlist_' + [guid]::NewGuid().ToString('N') + '.xlsx')
+    Copy-Item -LiteralPath $Path -Destination $tempCopy -Force
+    Unblock-File -LiteralPath $tempCopy -ErrorAction SilentlyContinue
+
+    $zip = $null
+    try {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($tempCopy)
+    } catch {
+        throw "Не удалось открыть $Path : $($_.Exception.Message)"
+    }
+
+    try {
+        # общие строки
+        $shared = New-Object System.Collections.ArrayList
+        $siEntry = $zip.Entries | Where-Object { $_.FullName -eq 'xl/sharedStrings.xml' }
+        if ($siEntry) {
+            $sr = New-Object System.IO.StreamReader($siEntry.Open())
+            $siText = $sr.ReadToEnd()
+            $sr.Close()
+
+            $doc = New-Object System.Xml.XmlDocument
+            $doc.LoadXml($siText)
+            foreach ($node in $doc.SelectNodes("//*[local-name()='si']")) {
+                $parts = @()
+                foreach ($t in $node.SelectNodes(".//*[local-name()='t']")) { $parts += $t.InnerText }
+                [void]$shared.Add(($parts -join ''))
+            }
+        }
+
+        # первый лист
+        $sheetEntry = $zip.Entries | Where-Object { $_.FullName -match '^xl/worksheets/sheet1\.xml$' }
+        if (-not $sheetEntry) { return @() }
+
+        $sr2 = New-Object System.IO.StreamReader($sheetEntry.Open())
+        $sheetText = $sr2.ReadToEnd()
+        $sr2.Close()
+
+        $doc2 = New-Object System.Xml.XmlDocument
+        $doc2.LoadXml($sheetText)
+
+        $grid = New-Object System.Collections.ArrayList
+        foreach ($rowNode in $doc2.SelectNodes("//*[local-name()='row']")) {
+            $cells = @{}
+            foreach ($c in $rowNode.SelectNodes("./*[local-name()='c']")) {
+                $ref = $c.GetAttribute('r')
+                $letters = ($ref -replace '\d', '')
+                $idx = 0
+                foreach ($ch in $letters.ToCharArray()) { $idx = $idx * 26 + ([int][char]$ch - 64) }
+                $idx = $idx - 1
+
+                $type = $c.GetAttribute('t')
+                $val = ''
+                if ($type -eq 's') {
+                    $v = $c.SelectSingleNode("./*[local-name()='v']")
+                    if ($v) {
+                        $n = [int]$v.InnerText
+                        if ($n -lt $shared.Count) { $val = $shared[$n] }
+                    }
+                } elseif ($type -eq 'inlineStr') {
+                    $is = $c.SelectSingleNode("./*[local-name()='is']")
+                    if ($is) { $val = $is.InnerText }
+                } else {
+                    $v = $c.SelectSingleNode("./*[local-name()='v']")
+                    if ($v) { $val = $v.InnerText }
+                }
+                $cells[$idx] = $val
+            }
+
+            if ($cells.Count -gt 0) {
+                $max = ($cells.Keys | Measure-Object -Maximum).Maximum
+                $arr = @()
+                for ($i = 0; $i -le $max; $i++) {
+                    if ($cells.ContainsKey($i)) { $arr += [string]$cells[$i] } else { $arr += '' }
+                }
+                [void]$grid.Add($arr)
+            }
+        }
+        return $grid
+    } finally {
+        if ($zip) { $zip.Dispose() }
+        if (Test-Path -LiteralPath $tempCopy) { Remove-Item -LiteralPath $tempCopy -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Import-ArmList {
+    param([string]$Path, [string]$Pattern)
+
+    if ($Path -and -not (Test-Path -LiteralPath $Path)) {
+        throw "Список АРМ не найден: $Path"
+    }
+
+    $grid = @()
+    $ext = ''
+    if ($Path) { $ext = [System.IO.Path]::GetExtension($Path).ToLower() }
+
+    switch ($ext) {
+        '.xlsx' { $grid = ConvertFrom-ArmXlsx -Path $Path }
+        '.csv'  {
+            $first = Get-Content -LiteralPath $Path -TotalCount 1 -Encoding UTF8
+            $delim = ','
+            if ($first -and ($first.Split(';').Count -gt $first.Split(',').Count)) { $delim = ';' }
+
+            $rows = @(Import-Csv -LiteralPath $Path -Delimiter $delim -Encoding UTF8)
+            if ($rows.Count -gt 0) {
+                $grid += ,@($rows[0].PSObject.Properties.Name)
+                foreach ($r in $rows) { $grid += ,@($r.PSObject.Properties.Value) }
+            }
+        }
+        default {
+            $grid = @()
+            foreach ($l in (Get-Content -LiteralPath $Path -Encoding UTF8)) {
+                if ($l.Trim()) { $grid += ,@($l.Trim()) }
+            }
+        }
+    }
+
+    # --- ищем строку заголовков: та, где есть «№» или «п/п»
+    $headerIdx = -1
+    for ($i = 0; $i -lt [Math]::Min($grid.Count, 15); $i++) {
+        $joined = ($grid[$i] -join '|')
+        if ($joined -match '№|п/п') {
+            $headerIdx = $i
+            break
+        }
+    }
+
+    $arms = @()
+
+    if ($headerIdx -ge 0) {
+        $header = $grid[$headerIdx]
+        $colArm  = -1
+        $colHost = -1
+        $colIspdn = -1
+        $colDesc = -1
+
+        for ($c = 0; $c -lt $header.Count; $c++) {
+            $h = ([string]$header[$c]).ToLower()
+            if ($colArm  -lt 0 -and $h -match '№|п/п') { $colArm = $c }
+            if ($colHost -lt 0 -and $h -match 'пк|компьютер|имя|host') { $colHost = $c }
+            if ($colIspdn -lt 0 -and $h -match 'испдн|асу|кии|систем') { $colIspdn = $c }
+            if ($colDesc -lt 0 -and $h -match 'описание|размещ|кабинет|функционал') { $colDesc = $c }
+        }
+        if ($colArm -lt 0) { $colArm = 0 }
+
+        for ($i = $headerIdx + 1; $i -lt $grid.Count; $i++) {
+            $row = $grid[$i]
+            if (-not $row -or $row.Count -eq 0) { continue }
+
+            $armRaw = ''
+            if ($colArm -lt $row.Count) { $armRaw = ([string]$row[$colArm]).Trim() }
+            if (-not $armRaw) { continue }
+            if ($armRaw -notmatch '^\d+$') { continue }
+
+            $hostName = ''
+            if ($colHost -ge 0 -and $colHost -lt $row.Count) {
+                $hostName = ([string]$row[$colHost]).Trim()
+            }
+            $desc = ''
+            if ($colDesc -ge 0 -and $colDesc -lt $row.Count) {
+                $desc = ([string]$row[$colDesc]).Trim()
+            }
+            $ispdn = ''
+            if ($colIspdn -ge 0 -and $colIspdn -lt $row.Count) {
+                $ispdn = ([string]$row[$colIspdn]).Trim()
+            }
+
+            $arms += [pscustomobject]@{
+                Arm         = [int]$armRaw
+                Host        = $hostName
+                Ispdn       = $ispdn
+                Description = $desc
+                Source      = 'file'
+            }
+        }
+    } else {
+        # простой список хостов, номер по порядку
+        $n = 0
+        foreach ($row in $grid) {
+            $val = ([string]($row -join ' ')).Trim()
+            if (-not $val) { continue }
+            if ($val -match '^\d+$') { continue }
+            $n++
+            $arms += [pscustomobject]@{
+                Arm         = $n
+                Host        = $val
+                Ispdn       = ''
+                Description = ''
+                Source      = 'file'
+            }
+        }
+    }
+
+    # --- если имени хоста нет, пробуем собрать по шаблону
+    $missing = @($arms | Where-Object { -not $_.Host })
+    if ($missing.Count -gt 0) {
+        Write-Log ("В списке нет имени ПК для {0} АРМ — собираю по шаблону «{1}»." -f $missing.Count, $Pattern) 'WARN'
+        foreach ($a in $missing) {
+            $a.Host = $Pattern -replace '\{0\}', $a.Arm
+        }
+    }
+
+    # --- обогащение из AD
+    if ($script:Cfg.UseAD) {
+        try {
+            Import-Module ActiveDirectory -ErrorAction Stop
+            $computers = Get-ADComputer -Filter * -Properties Description -ErrorAction Stop
+            $byName = @{}
+            foreach ($c in $computers) { $byName[$c.Name.ToLower()] = $c }
+
+            foreach ($a in $arms) {
+                $hit = $byName[$a.Host.ToLower()]
+                if (-not $hit) {
+                    $needle = ('{0}' -f $a.Arm)
+                    $hit = $computers | Where-Object { $_.Name -match "(^|\D)0*$needle(\D|$)" } | Select-Object -First 1
+                }
+                if ($hit) {
+                    $a.Host = $hit.Name
+                    $a.Source = 'ad'
+                }
+            }
+            Write-Log 'Список сопоставлен с Active Directory.' 'OK'
+        } catch {
+            Write-Log "AD недоступен: $($_.Exception.Message)" 'WARN'
+        }
+    }
+
+    return $arms
+}
+
+#endregion
+
+#region -------------------------------------------------------------- подготовка
+
+function Initialize-Stage {
+    Write-Step 'Подготовка общей папки'
+
+    $stage = $script:Cfg.StageShare
+    $localRoot = $PSScriptRoot
+
+    if (-not $script:Cfg.DryRun) {
+        if (-not (Test-Path -LiteralPath $stage)) {
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+        }
+    }
+
+    $payload = @()
+
+    if ($script:Cfg.InstallMode -eq 'Msi' -and $script:MsiPath) {
+        $payload += [pscustomobject]@{ Local = $script:MsiPath; Name = (Split-Path $script:MsiPath -Leaf) }
+    }
+    foreach ($f in $script:DefFiles) {
+        $payload += [pscustomobject]@{ Local = $f; Name = (Split-Path $f -Leaf) }
+    }
+
+    $runner = Join-Path $localRoot 'OvalRunner.ps1'
+    if (Test-Path -LiteralPath $runner) {
+        $payload += [pscustomobject]@{ Local = $runner; Name = 'OvalRunner.ps1' }
+    } else {
+        Write-Log 'OvalRunner.ps1 не найден рядом со скриптом — раскатка не сработает.' 'ERR'
+    }
+
+    foreach ($item in $payload) {
+        $dst = Join-Path $stage $item.Name
+        if ($script:Cfg.DryRun) {
+            Write-Log ("[dry] копирование {0} -> {1}" -f $item.Name, $dst) 'INFO'
+            continue
+        }
+        $size = (Get-Item -LiteralPath $item.Local).Length
+        Write-Log ("Копирую {0} ({1:N1} МБ)..." -f $item.Name, ($size / 1MB))
+        Copy-Item -LiteralPath $item.Local -Destination $dst -Force
+        Write-Log ("  готово: {0}" -f $dst) 'OK'
+    }
+
+    $script:StagePayload = @($payload | ForEach-Object { $_.Name })
+    Write-Log ("В общей папке {0} файлов." -f $script:StagePayload.Count) 'OK'
+}
+
+#endregion
+
+#region -------------------------------------------------------------- транспорт
+
+function Invoke-RemoteFileSystem {
+    <#
+        Выполняет действие над папкой на удалённом АРМ.
+        Если заданы явные учётные данные — подключает временный PSDrive,
+        иначе работает по UNC от текущего пользователя.
+        В $Action передаётся путь к рабочей папке на хосте.
+    #>
+    param(
+        [string]$Computer,
+        [string]$RemoteDir,
+        [scriptblock]$Action
+    )
+
+    $letter = $RemoteDir.Substring(0,1).ToUpper()
+    $rel    = $RemoteDir.Substring(3)          # "C:\ScanOVAL" -> "ScanOVAL"
+    $share  = '\\{0}\{1}$' -f $Computer, $letter
+
+    if (-not $script:Cfg.Credential) {
+        $root = Join-Path $share $rel
+        if (-not (Test-Path -LiteralPath $root)) {
+            New-Item -ItemType Directory -Force -Path $root | Out-Null
+        }
+        return (& $Action $root)
+    }
+
+    $name  = 'OVL' + (Get-Random -Minimum 10 -Maximum 99)
+    $drive = $null
+    try {
+        $drive = New-PSDrive -Name $name -PSProvider FileSystem -Root $share `
+                    -Credential $script:Cfg.Credential -Scope Script -ErrorAction Stop
+        $root = Join-Path ($name + ':') $rel
+        if (-not (Test-Path -LiteralPath $root)) {
+            New-Item -ItemType Directory -Force -Path $root | Out-Null
+        }
+        return (& $Action $root)
+    } finally {
+        if ($drive) { Remove-PSDrive -Name $name -Scope Script -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Copy-PayloadToHost {
+    param(
+        [string]$Computer,
+        [string]$StagePath,
+        [string[]]$Names,
+        [string]$RemoteDir
+    )
+
+    try {
+        Invoke-RemoteFileSystem -Computer $Computer -RemoteDir $RemoteDir -Action {
+            param($root)
+            foreach ($n in $Names) {
+                $src = Join-Path $StagePath $n
+                if (-not (Test-Path -LiteralPath $src)) { continue }
+                Copy-Item -LiteralPath $src -Destination (Join-Path $root $n) -Force
+            }
+        } | Out-Null
+        return $true
+    } catch {
+        Write-Log ("{0}: копирование не удалось — {1}" -f $Computer, $_.Exception.Message) 'ERR'
+        return $false
+    }
+}
+
+function Invoke-PsExec {
+    param(
+        [string]$Computer,
+        [string]$Arguments,
+        [switch]$Interactive,
+        [switch]$Wait,
+        [int]$TimeoutSec = 300
+    )
+
+    $exe = Find-PsExec
+    if (-not $exe) { throw 'PsExec.exe не найден' }
+
+    $psArgs = @("\\$Computer", '-accepteula', '-nobanner')
+    if ($Interactive) { $psArgs += '-i' }
+    if (-not $Wait) { $psArgs += '-d' }
+    $psArgs += $Arguments
+
+    $log = Join-Path $script:Cfg.CollectDir ("psexec_{0}.log" -f $Computer)
+    $proc = Start-Process -FilePath $exe -ArgumentList $psArgs -NoNewWindow -PassThru -RedirectStandardOutput $log -RedirectStandardError ($log + '.err')
+    if ($Wait) {
+        $null = $proc.WaitForExit($TimeoutSec * 1000)
+    }
+    return $proc
+}
+
+function Install-ScanOval {
+    param([string]$Computer)
+
+    $remoteDir = $script:Cfg.RemoteWorkDir
+    $msiName = Split-Path $script:MsiPath -Leaf
+
+    if ($script:Cfg.InstallMode -eq 'Portable') {
+        Write-Log ("{0}: portable-режим, установка не требуется" -f $Computer)
+        return $true
+    }
+
+    $msiArgs = "/i `"$remoteDir\$msiName`" /qn /norestart /l*v `"$remoteDir\install.log`""
+
+    try {
+        switch ($script:Cfg.Transport) {
+            'PsExec' {
+                $null = Invoke-PsExec -Computer $Computer -Arguments "msiexec.exe $msiArgs" -Wait -TimeoutSec 600
+            }
+            'WinRM' {
+                $sess = New-CimSession -ComputerName $Computer -Credential $script:Cfg.Credential -ErrorAction Stop
+                $null = Invoke-CimMethod -CimSession $sess -ClassName Win32_Process -MethodName Create -Arguments @{
+                    CommandLine = "msiexec.exe $msiArgs"
+                }
+                Remove-CimSession $sess
+            }
+            default {
+                Write-Log ("{0}: установка пропущена (транспорт {1})" -f $Computer, $script:Cfg.Transport) 'WARN'
+            }
+        }
+        return $true
+    } catch {
+        Write-Log ("{0}: установка не удалась — {1}" -f $Computer, $_.Exception.Message) 'ERR'
+        return $false
+    }
+}
+
+function Get-LoggedOnUser {
+    param([string]$Computer)
+    try {
+        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ComputerName $Computer -ErrorAction Stop
+        if ($cs.UserName) { return $cs.UserName }
+    } catch { }
+    return $null
+}
+
+#endregion
+
+#region ------------------------------------------------------------- сканирование
+
+function New-JobFile {
+    param(
+        [string]$Computer,
+        [pscustomobject]$Arm,
+        [string]$LocalJobPath
+    )
+
+    $defs = @()
+    foreach ($f in $script:DefFiles) {
+        $name = Split-Path $f -Leaf
+        if ($script:Cfg.XmlFromShare) {
+            $defs += (Join-Path $script:Cfg.StageShare $name)
+        } else {
+            $defs += (Join-Path $script:Cfg.RemoteWorkDir $name)
+        }
+    }
+
+    $reportName = Expand-Name -Template $script:Cfg.ReportTemplate -Arm $Arm
+
+    $job = [pscustomobject]@{
+        Arm          = $reportName
+        ArmNumber    = $Arm.Arm
+        Computer     = $Computer
+        OutDir       = (Join-Path $script:Cfg.RemoteWorkDir 'out')
+        Definitions  = $defs
+        TimeoutMin   = $script:Cfg.TimeoutMin
+        DumpUi       = $false
+        ReportFile   = (Get-SafeFileName $reportName) + '.html'
+    }
+
+    $json = $job | ConvertTo-Json -Depth 5
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($LocalJobPath, $json, $utf8)
+}
+
+function Start-RemoteScan {
+    param(
+        [string]$Computer,
+        [pscustomobject]$Arm
+    )
+
+    $remoteDir = $script:Cfg.RemoteWorkDir
+    $jobLocal  = Join-Path $script:Cfg.CollectDir ("job_{0}.json" -f $Computer)
+    New-JobFile -Computer $Computer -Arm $Arm -LocalJobPath $jobLocal
+
+    # job.json кладём на хост
+    Invoke-RemoteFileSystem -Computer $Computer -RemoteDir $remoteDir -Action {
+        param($root)
+        Copy-Item -LiteralPath $jobLocal -Destination (Join-Path $root 'job.json') -Force
+    } | Out-Null
+
+    $psCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$remoteDir\OvalRunner.ps1`" -Job `"$remoteDir\job.json`""
+
+    switch ($script:Cfg.Transport) {
+        'PsExec' {
+            # -i -s: интерактивная сессия, права SYSTEM — GUI виден, пароль не нужен
+            $null = Invoke-PsExec -Computer $Computer -Arguments $psCmd -Interactive -Wait:$false
+            Write-Log ("{0}: сканирование запущено (PsExec -i -s)" -f $Computer) 'OK'
+        }
+        'WinRM' {
+            $user = Get-LoggedOnUser -Computer $Computer
+            if (-not $user) {
+                throw 'нет пользователя в сессии — GUI-запуск невозможен'
+            }
+            $action  = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ("-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$remoteDir\OvalRunner.ps1`" -Job `"$remoteDir\job.json`"")
+            $princ   = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+            $sett    = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes ($script:Cfg.TimeoutMin + 30))
+            Register-ScheduledTask -TaskName 'ScanOVAL-Fleet' -Action $action -Principal $princ -Settings $sett -ComputerName $Computer -Force -ErrorAction Stop | Out-Null
+            Start-ScheduledTask -TaskName 'ScanOVAL-Fleet' -ComputerName $Computer -ErrorAction Stop
+            Write-Log ("{0}: задача запущена под {1}" -f $Computer, $user) 'OK'
+        }
+        default { throw "Транспорт $($script:Cfg.Transport) не поддерживает удалённый запуск" }
+    }
+}
+
+function Wait-RemoteScan {
+    param(
+        [string]$Computer,
+        [pscustomobject]$Arm,
+        [int]$TimeoutMin
+    )
+
+    $reportName = (Get-SafeFileName (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $Arm)) + '.html'
+    $outDir     = Join-Path $script:Cfg.RemoteWorkDir 'out'
+    $deadline   = (Get-Date).AddMinutes($TimeoutMin)
+    $done       = $false
+
+    while ((Get-Date) -lt $deadline) {
+        $state = Invoke-RemoteFileSystem -Computer $Computer -RemoteDir $outDir -Action {
+            param($root)
+            $r = @{ Report = $false; Status = '' }
+            if (Test-Path -LiteralPath (Join-Path $root $reportName)) { $r.Report = $true }
+            $sf = Join-Path $root 'status.txt'
+            if (Test-Path -LiteralPath $sf) {
+                $r.Status = (Get-Content -LiteralPath $sf -Raw -ErrorAction SilentlyContinue)
+            }
+            return $r
+        }
+
+        if ($state.Report) {
+            Start-Sleep -Seconds 2   # дать программе дописать файл
+            return $true
+        }
+        if ($state.Status -match 'FAILED') { return $false }
+        Start-Sleep -Seconds 10
+    }
+    return $done
+}
+
+function Invoke-FleetScan {
+    Write-Step 'Сканирование АРМ'
+
+    $online = @($script:Arms | Where-Object { $_.Online })
+
+    if ($script:Cfg.DryRun) {
+        foreach ($a in $online) {
+            Write-Log ("[dry] {0} ({1}) — запуск агента" -f $a.Host, $a.Arm)
+        }
+        return
+    }
+
+    foreach ($a in $online) {
+        Write-Log ("--- {0} ({1}) ---" -f $a.Host, (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $a))
+        try {
+            Start-RemoteScan -Computer $a.Host -Arm $a
+            $ok = Wait-RemoteScan -Computer $a.Host -Arm $a -TimeoutMin $script:Cfg.TimeoutMin
+            if ($ok) {
+                $a.ScanStatus = 'OK'
+                Write-Log ("{0}: отчёт получен" -f $a.Host) 'OK'
+            } else {
+                $a.ScanStatus = 'TIMEOUT'
+                Write-Log ("{0}: отчёт не появился за {1} мин" -f $a.Host, $script:Cfg.TimeoutMin) 'ERR'
+            }
+        } catch {
+            $a.ScanStatus = 'ERROR'
+            Write-Log ("{0}: {1}" -f $a.Host, $_.Exception.Message) 'ERR'
+        }
+
+        # чистим задачу
+        if ($script:Cfg.Transport -eq 'WinRM') {
+            try { Unregister-ScheduledTask -TaskName 'ScanOVAL-Fleet' -ComputerName $a.Host -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+        }
+    }
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- раскатка
+
+function Deploy-Fleet {
+    Write-Step 'Раскатка и проверка доступности'
+
+    $stage = $script:Cfg.StageShare
+    $names = $script:StagePayload
+
+    foreach ($a in $script:Arms) {
+        $c = $a.Host
+        Write-Log ("--- {0} ({1}) ---" -f $c, (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $a))
+
+        if (-not (Test-TcpPort -Computer $c -Port 445)) {
+            $a.Online = $false
+            $a.DeployStatus = 'OFFLINE'
+            Write-Log ("{0}: порт 445 закрыт — АРМ недоступен" -f $c) 'WARN'
+            continue
+        }
+
+        if ($script:Cfg.DryRun) {
+            $a.Online = $true
+            $a.DeployStatus = 'DRY'
+            Write-Log ("[dry] копирование и установка на {0}" -f $c)
+            continue
+        }
+
+        $copied = Copy-PayloadToHost -Computer $c -StagePath $stage -Names $names -RemoteDir $script:Cfg.RemoteWorkDir
+        if (-not $copied) {
+            $a.Online = $false
+            $a.DeployStatus = 'COPYFAIL'
+            continue
+        }
+
+        $null = Install-ScanOval -Computer $c
+        $a.Online = $true
+        $a.DeployStatus = 'OK'
+        Write-Log ("{0}: дистрибутив разложен" -f $c) 'OK'
+    }
+
+    $bad = @($script:Arms | Where-Object { -not $_.Online })
+    if ($bad.Count -gt 0) {
+        Write-Log ("Недоступно АРМ: {0} — их нужно доснять отдельно." -f $bad.Count) 'WARN'
+    }
+}
+
+#endregion
+
+#region ------------------------------------------------------------------ сбор
+
+function Collect-Results {
+    Write-Step 'Сбор отчётов'
+
+    $dest = $script:Cfg.CollectDir
+    $ok = 0; $fail = 0
+
+    foreach ($a in $script:Arms) {
+        if (-not $a.Online) { continue }
+
+        $reportName = (Get-SafeFileName (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $a)) + '.html'
+        $outDir     = Join-Path $script:Cfg.RemoteWorkDir 'out'
+
+        $got = $false
+        try {
+            $got = Invoke-RemoteFileSystem -Computer $a.Host -RemoteDir $outDir -Action {
+                param($root)
+                $src = Join-Path $root $reportName
+                if (-not (Test-Path -LiteralPath $src)) { return $false }
+                Copy-Item -LiteralPath $src -Destination (Join-Path $dest $reportName) -Force
+
+                $rlog = Join-Path $root 'runner.log'
+                if (Test-Path -LiteralPath $rlog) {
+                    Copy-Item -LiteralPath $rlog -Destination (Join-Path $dest ("runner_{0}.log" -f $a.Host)) -Force
+                }
+                return $true
+            }
+        } catch {
+            Write-Log ("{0}: копирование отчёта не удалось — {1}" -f $a.Host, $_.Exception.Message) 'ERR'
+        }
+
+        if ($got) {
+            $a.Collected  = $true
+            $a.ReportFile = $reportName
+            $ok++
+            Write-Log ("{0}: {1}" -f $a.Host, $reportName) 'OK'
+        } else {
+            $a.Collected = $false
+            $fail++
+            Write-Log ("{0}: отчёт не найден" -f $a.Host) 'WARN'
+        }
+    }
+
+    Write-Log ("Собрано {0}, не собрано {1}" -f $ok, $fail) 'OK'
+}
+
+#endregion
+
+#region --------------------------------------------------------------- упаковка
+
+function Build-Act {
+    <#
+        АКТ выполненных работ по форме Инструкции (раздел 4).
+        Один акт на каждую ИСПДн. Формат RTF — открывается в Word,
+        правится и подписывается без конвертации.
+        Число уязвимостей берётся из реальных отчётов ScanOVAL.
+    #>
+    param([string]$OutDir)
+
+    $scanned = @($script:Arms | Where-Object { $_.Collected })
+    if ($scanned.Count -eq 0) {
+        Write-Log 'Нет собранных отчётов — акт не формируется.' 'WARN'
+        return
+    }
+
+    $groups = $scanned | Group-Object -Property { if ($_.Ispdn) { $_.Ispdn } else { 'ИСПДн не указана' } }
+    $made = 0
+
+    foreach ($g in $groups) {
+        $ispdn = $g.Name
+        $rows  = @($g.Group)
+        $allIds = @()
+
+        foreach ($r in $rows) {
+            $st = Get-ReportStats -Path (Join-Path $script:Cfg.CollectDir $r.ReportFile)
+            $r | Add-Member -NotePropertyName VulnCount -NotePropertyValue $st.Count -Force
+            $allIds += $st.Ids
+        }
+        $allIds = @($allIds | Sort-Object -Unique)
+
+        $conclusion = 'положительное — уязвимостей на АРМ не выявлено'
+        if ($allIds.Count -gt 0) {
+            $conclusion = 'отрицательное — выявлены уязвимости, требуется устранение'
+        }
+
+        $L = New-Object System.Collections.ArrayList
+        [void]$L.Add('УТВЕРЖДАЮ')
+        [void]$L.Add('')
+        [void]$L.Add(('Руководитель ' + $script:Cfg.OrgName + ' ____________________'))
+        [void]$L.Add('Подпись, печать')
+        [void]$L.Add('')
+        [void]$L.Add('АКТ')
+        [void]$L.Add('выполненных работ по анализу защищенности')
+        [void]$L.Add($ispdn)
+        [void]$L.Add($script:Cfg.OrgName)
+        [void]$L.Add('')
+        [void]$L.Add(('г. Нижний Новгород' + "`t`t" + (Get-Date -Format 'dd.MM.yyyy')))
+        [void]$L.Add('')
+        [void]$L.Add('В соответствии с приказом министерства здравоохранения Нижегородской области')
+        [void]$L.Add('от ________ № ________ выполнены работы по анализу защищенности')
+        [void]$L.Add(('информационной системы «' + $ispdn + '» в соответствии с Методикой ФСТЭК России от 25.11.2025.'))
+        [void]$L.Add('')
+        [void]$L.Add('Работы выполнены сертифицированным средством ФСТЭК России ScanOVAL.')
+        [void]$L.Add('')
+        [void]$L.Add('1. Сбор исходной информации и инвентаризация. Обследованы следующие АРМ:')
+        [void]$L.Add('')
+        [void]$L.Add(('№ АРМ' + "`t" + 'Имя ПК' + "`t" + 'Размещение' + "`t" + 'Уязвимостей'))
+        foreach ($r in ($rows | Sort-Object Arm)) {
+            [void]$L.Add(('АРМ №' + $r.Arm + "`t" + $r.Host + "`t" + $r.Description + "`t" + $r.VulnCount))
+        }
+        [void]$L.Add('')
+        [void]$L.Add(('Всего обследовано АРМ: ' + $rows.Count + '. Выявлено уникальных уязвимостей: ' + $allIds.Count + '.'))
+        [void]$L.Add('')
+        [void]$L.Add('2. Первичный анализ уязвимостей: внутреннее сканирование (С2) выполнено')
+        [void]$L.Add('локально на каждом АРМ с использованием учётной записи администратора,')
+        [void]$L.Add('с загруженным полным списком уязвимостей ФСТЭК (AllForFSTEC, части 1 и 2).')
+        [void]$L.Add('')
+        [void]$L.Add('3. Оценка критичности выявленных уязвимостей и рекомендации по устранению:')
+        [void]$L.Add('отчёты ScanOVAL по каждому АРМ прилагаются, содержат уровни опасности,')
+        [void]$L.Add('количество уязвимостей по уровням и подробные сведения по каждой уязвимости.')
+        [void]$L.Add('')
+        [void]$L.Add('4. Повторный анализ уязвимостей после реализации мер защиты информации')
+        [void]$L.Add('проводится после устранения выявленных уязвимостей.')
+        [void]$L.Add('')
+        [void]$L.Add(('Заключение по результатам анализа: ' + $conclusion + '.'))
+        [void]$L.Add('')
+        [void]$L.Add('')
+        [void]$L.Add('Работы выполнил: ____________________ / ____________________')
+        [void]$L.Add('')
+        [void]$L.Add('Приложение: отчёты ScanOVAL на каждом АРМ (формат HTML), ' + $rows.Count + ' шт.')
+
+        $rtf = New-Object System.Text.StringBuilder
+        [void]$rtf.Append("{\rtf1\ansi\deff0{\fonttbl{\f0 Times New Roman;}}`r`n\f0\fs24`r`n")
+        foreach ($line in $L) {
+            [void]$rtf.Append((ConvertTo-RtfText $line))
+            [void]$rtf.Append("\par`r`n")
+        }
+        [void]$rtf.Append('}')
+
+        $fname = (Get-SafeFileName ('АКТ ' + $ispdn)) + '.rtf'
+        $path  = Join-Path $OutDir $fname
+        [System.IO.File]::WriteAllText($path, $rtf.ToString(), [System.Text.Encoding]::ASCII)
+        $made++
+        Write-Log ("АКТ: {0} (уязвимостей: {1})" -f $fname, $allIds.Count) 'OK'
+    }
+
+    Write-Log ("Актов сформировано: {0}" -f $made) 'OK'
+}
+
+function Build-Package {
+    Write-Step 'Упаковка по требованиям приказа'
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+    $src     = $script:Cfg.CollectDir
+    $pkgRoot = Join-Path $src '_package'
+    if (Test-Path -LiteralPath $pkgRoot) { Remove-Item -LiteralPath $pkgRoot -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $pkgRoot | Out-Null
+
+    $made = 0
+    foreach ($a in ($script:Arms | Where-Object { $_.Collected })) {
+        $name = Get-SafeFileName (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $a)
+        $html = Join-Path $src ($a.ReportFile)
+
+        $tmp = Join-Path $pkgRoot ('_tmp_' + $a.Arm)
+        New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+        Copy-Item -LiteralPath $html -Destination (Join-Path $tmp $a.ReportFile) -Force
+
+        $zip = Join-Path $pkgRoot ($name + '.zip')
+        [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $tmp,
+            $zip,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false,
+            [System.Text.Encoding]::UTF8
+        )
+        Remove-Item -LiteralPath $tmp -Recurse -Force
+        $made++
+        Write-Log ("{0}.zip" -f $name) 'OK'
+    }
+
+    # список АРМ внутрь архива
+    if ($script:Cfg.ArmListPath -and (Test-Path -LiteralPath $script:Cfg.ArmListPath)) {
+        Copy-Item -LiteralPath $script:Cfg.ArmListPath -Destination $pkgRoot -Force
+    }
+
+    $archName = $script:Cfg.ArchiveName.Replace('{org}', $script:Cfg.OrgName)
+    $archName = $archName.Trim(' ', '.')
+    if (-not $archName) { $archName = 'Отчеты ScanOVAL' }
+    $finalDir = Join-Path $src 'Итог'
+    New-Item -ItemType Directory -Force -Path $finalDir | Out-Null
+    $final = Join-Path $finalDir ($archName + '.zip')
+
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $pkgRoot,
+        $final,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $false,
+        [System.Text.Encoding]::UTF8
+    )
+
+    Write-Log ("Упаковано {0} отчётов" -f $made) 'OK'
+    Write-Log ("Итоговый архив: $final") 'OK'
+
+    # сводка для отчёта в Минздрав
+    $summary = Join-Path $finalDir 'Сводка.csv'
+    $script:Arms | Select-Object Arm, Host, Ispdn, Description, DeployStatus, ScanStatus, Collected, ReportFile |
+        Export-Csv -LiteralPath $summary -NoTypeInformation -Encoding UTF8
+    Write-Log ("Сводка: $summary") 'OK'
+
+    Build-Act -OutDir $finalDir
+}
+
+#endregion
+
+#region ------------------------------------------------------------------ main
+
+function Show-Summary {
+    Write-Step 'Итог'
+
+    $total    = $script:Arms.Count
+    $scanned  = @($script:Arms | Where-Object { $_.Collected }).Count
+    $offline  = @($script:Arms | Where-Object { -not $_.Online }).Count
+
+    Write-Host ("  Всего АРМ      : {0}" -f $total)
+    Write-Host ("  Отчёт получен  : {0}" -f $scanned) -ForegroundColor Green
+    Write-Host ("  Недоступно     : {0}" -f $offline) -ForegroundColor $(if ($offline -gt 0) { 'Yellow' } else { 'Gray' })
+    Write-Host ''
+
+    if ($offline -gt 0) {
+        Write-Host '  Требуют внимания:' -ForegroundColor Yellow
+        foreach ($a in ($script:Arms | Where-Object { -not $_.Online -or -not $_.Collected })) {
+            $why = 'нет связи'
+            if ($a.Online -and -not $a.Collected) { $why = 'отчёт не сформирован' }
+            Write-Host ("    АРМ №{0,-3} {1,-20} {2}" -f $a.Arm, $a.Host, $why) -ForegroundColor Yellow
+        }
+    }
+}
+
+# --- точка входа -----------------------------------------------------------
+
+if (-not $SkipWizard) {
+    Write-Host ''
+    Write-Host '  ScanOVAL: массовый анализ защищённости АРМ' -ForegroundColor Cyan
+    Write-Host '  Мастер настройки. Enter — принять значение по умолчанию.' -ForegroundColor DarkGray
+}
+
+Resolve-Configuration
+
+if (-not $script:Arms) {
+    if ($script:Cfg.ArmListPath -or $script:Cfg.UseAD) {
+        Write-Step 'Список АРМ'
+        $script:Arms = @(Import-ArmList -Path $script:Cfg.ArmListPath -Pattern $script:Cfg.NamePattern)
+        foreach ($a in $script:Arms) {
+            $a | Add-Member -NotePropertyName Online       -NotePropertyValue $false -Force
+            $a | Add-Member -NotePropertyName DeployStatus -NotePropertyValue ''     -Force
+            $a | Add-Member -NotePropertyName ScanStatus   -NotePropertyValue ''     -Force
+            $a | Add-Member -NotePropertyName Collected    -NotePropertyValue $false -Force
+            $a | Add-Member -NotePropertyName ReportFile   -NotePropertyValue ''     -Force
+        }
+        Write-Log ("АРМ в списке: {0}" -f $script:Arms.Count) 'OK'
+        Write-Log ("Первые: " + (($script:Arms | Select-Object -First 5 | ForEach-Object { "№$($_.Arm)/$($_.Host)" }) -join ', '))
+    } else {
+        throw 'Не задан список АРМ (-ArmListPath) и не включён -UseAD'
+    }
+}
+
+if ($script:Arms.Count -eq 0) {
+    throw 'Список АРМ пуст — проверь файл.'
+}
+
+# предупреждение о пустых именах
+$noHost = @($script:Arms | Where-Object { -not $_.Host })
+if ($noHost.Count -gt 0) {
+    throw ("Не удалось определить имя ПК для {0} АРМ. Заполни колонку с именем компьютера или задай -NamePattern." -f $noHost.Count)
+}
+
+if ($PackageOnly) {
+    foreach ($a in $script:Arms) {
+        $rn = (Get-SafeFileName (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $a)) + '.html'
+        $exists = Test-Path -LiteralPath (Join-Path $script:Cfg.CollectDir $rn)
+        $a | Add-Member -NotePropertyName Collected    -NotePropertyValue $exists -Force
+        $a | Add-Member -NotePropertyName ReportFile   -NotePropertyValue $rn     -Force
+        $a | Add-Member -NotePropertyName Online       -NotePropertyValue $true   -Force
+        $a | Add-Member -NotePropertyName DeployStatus -NotePropertyValue 'skip'  -Force
+        $a | Add-Member -NotePropertyName ScanStatus   -NotePropertyValue 'skip'  -Force
+    }
+    Build-Package
+    Show-Summary
+    return
+}
+
+if (-not $CollectOnly) {
+    Initialize-Stage
+    Deploy-Fleet
+    Invoke-FleetScan
+}
+
+if ($script:Cfg.DryRun) {
+    Write-Step 'Пробный прогон'
+    Write-Log 'Режим -DryRun: сбор отчётов и упаковка не выполняются.' 'WARN'
+    Write-Log ("АРМ в списке: {0}" -f $script:Arms.Count) 'OK'
+    foreach ($a in $script:Arms) {
+        Write-Log ("  №{0,-3} {1,-20} {2}" -f $a.Arm, $a.Host, $a.Description)
+    }
+    Write-Host ''
+    Write-Log 'Проверка параметров пройдена. Запусти без -DryRun.' 'OK'
+    return
+}
+
+Collect-Results
+Build-Package
+Show-Summary
+
+Write-Host ''
+Write-Log ("Готово. Отчёты и архив: " + (Join-Path $script:Cfg.CollectDir 'Итог')) 'OK'
+
+#endregion
