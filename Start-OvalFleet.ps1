@@ -162,21 +162,34 @@ function Confirm-Action {
     return ($a -match '^[YyДд]')
 }
 
-function Test-TcpPort {
+function Get-TcpPeerAddress {
+    <#
+        Пробует соединиться с портом и возвращает фактический адрес, с которым
+        установлено соединение. Это самый точный IP: он не зависит от DNS
+        и от того, сколько адаптеров у машины.
+        $null — порт закрыт или узел недоступен.
+    #>
     param([string]$Computer, [int]$Port, [int]$TimeoutMs = 1500)
+
     $client = New-Object System.Net.Sockets.TcpClient
     try {
         $iar = $client.BeginConnect($Computer, $Port, $null, $null)
         if ($iar.AsyncWaitHandle.WaitOne($TimeoutMs, $false) -and $client.Connected) {
             $client.EndConnect($iar)
-            return $true
+            return $client.Client.RemoteEndPoint.Address.ToString()
         }
-        return $false
+        return $null
     } catch {
-        return $false
+        return $null
     } finally {
         $client.Close()
     }
+}
+
+function Test-TcpPort {
+    param([string]$Computer, [int]$Port, [int]$TimeoutMs = 1500)
+    $addr = Get-TcpPeerAddress -Computer $Computer -Port $Port -TimeoutMs $TimeoutMs
+    return [bool]$addr
 }
 
 function Get-SafeFileName {
@@ -881,20 +894,19 @@ function Get-LoggedOnUser {
 
 function Get-HostIp {
     <#
-        IP-адрес АРМ для таблицы сопоставления.
-        Сначала адрес, который реально отвечает на пинг; иначе DNS, причём
-        предпочитается адрес из подсети рабочей машины — иначе у ПК с VPN,
-        VirtualBox или Hyper-V первым может оказаться служебный адаптер.
+        IP выключенной машины: только DNS, с жёстким таймаутом.
+        Раньше здесь был Test-Connection, и на неразрешимом имени он мог
+        висеть минутами — на 38 АРМ это часы простоя.
+        При нескольких адресах предпочитается тот, что в подсети рабочей
+        машины (иначе у ПК с VPN или VirtualBox первым окажется служебный).
     #>
-    param([string]$Computer)
+    param([string]$Computer, [int]$TimeoutMs = 3000)
 
     try {
-        $p = Test-Connection -ComputerName $Computer -Count 1 -ErrorAction Stop
-        if ($p -and $p.Address) { return $p.Address.IPAddressToString }
-    } catch { }
+        $task = [System.Net.Dns]::GetHostAddressesAsync($Computer)
+        if (-not $task.Wait($TimeoutMs)) { return '' }
 
-    try {
-        $addrs = @([System.Net.Dns]::GetHostAddresses($Computer) |
+        $addrs = @($task.Result |
                    Where-Object { $_.AddressFamily -eq 'InterNetwork' } |
                    ForEach-Object { $_.IPAddressToString })
 
@@ -913,9 +925,9 @@ function Get-HostIp {
             if ($myPrefixes -contains $prefix) { return $ip }
         }
         return $addrs[0]
-    } catch { }
-
-    return ''
+    } catch {
+        return ''
+    }
 }
 
 #endregion
@@ -1081,15 +1093,19 @@ function Deploy-Fleet {
         $c = $a.Host
         Write-Log ("--- {0} ({1}) ---" -f $c, (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $a))
 
-        # IP определяем до проверки связи: у выключенной машины он тоже нужен
-        $a.IP = Get-HostIp -Computer $c
+        # адрес берём из самого TCP-соединения: он точный и не зависит от DNS
+        $peer = Get-TcpPeerAddress -Computer $c -Port 445
 
-        if (-not (Test-TcpPort -Computer $c -Port 445)) {
+        if (-not $peer) {
             $a.Online = $false
             $a.DeployStatus = 'OFFLINE'
+            # для выключенной машины адрес всё равно нужен — пробуем DNS
+            $a.IP = Get-HostIp -Computer $c
             Write-Log ("{0} ({1}): порт 445 закрыт — АРМ недоступен" -f $c, $a.IP) 'WARN'
             continue
         }
+
+        $a.IP = $peer
 
         if ($script:Cfg.DryRun) {
             $a.Online = $true
