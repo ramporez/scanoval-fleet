@@ -802,6 +802,45 @@ function Get-LoggedOnUser {
     return $null
 }
 
+function Get-HostIp {
+    <#
+        IP-адрес АРМ для таблицы сопоставления.
+        Сначала адрес, который реально отвечает на пинг; иначе DNS, причём
+        предпочитается адрес из подсети рабочей машины — иначе у ПК с VPN,
+        VirtualBox или Hyper-V первым может оказаться служебный адаптер.
+    #>
+    param([string]$Computer)
+
+    try {
+        $p = Test-Connection -ComputerName $Computer -Count 1 -ErrorAction Stop
+        if ($p -and $p.Address) { return $p.Address.IPAddressToString }
+    } catch { }
+
+    try {
+        $addrs = @([System.Net.Dns]::GetHostAddresses($Computer) |
+                   Where-Object { $_.AddressFamily -eq 'InterNetwork' } |
+                   ForEach-Object { $_.IPAddressToString })
+
+        if ($addrs.Count -eq 0) { return '' }
+        if ($addrs.Count -eq 1) { return $addrs[0] }
+
+        $myPrefixes = @()
+        try {
+            $myPrefixes = @([System.Net.Dns]::GetHostAddresses([System.Net.Dns]::GetHostName()) |
+                Where-Object { $_.AddressFamily -eq 'InterNetwork' } |
+                ForEach-Object { ($_.IPAddressToString -split '\.')[0..2] -join '.' })
+        } catch { }
+
+        foreach ($ip in $addrs) {
+            $prefix = ($ip -split '\.')[0..2] -join '.'
+            if ($myPrefixes -contains $prefix) { return $ip }
+        }
+        return $addrs[0]
+    } catch { }
+
+    return ''
+}
+
 #endregion
 
 #region ------------------------------------------------------------- сканирование
@@ -965,17 +1004,20 @@ function Deploy-Fleet {
         $c = $a.Host
         Write-Log ("--- {0} ({1}) ---" -f $c, (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $a))
 
+        # IP определяем до проверки связи: у выключенной машины он тоже нужен
+        $a.IP = Get-HostIp -Computer $c
+
         if (-not (Test-TcpPort -Computer $c -Port 445)) {
             $a.Online = $false
             $a.DeployStatus = 'OFFLINE'
-            Write-Log ("{0}: порт 445 закрыт — АРМ недоступен" -f $c) 'WARN'
+            Write-Log ("{0} ({1}): порт 445 закрыт — АРМ недоступен" -f $c, $a.IP) 'WARN'
             continue
         }
 
         if ($script:Cfg.DryRun) {
             $a.Online = $true
             $a.DeployStatus = 'DRY'
-            Write-Log ("[dry] копирование и установка на {0}" -f $c)
+            Write-Log ("[dry] копирование и установка на {0} ({1})" -f $c, $a.IP)
             continue
         }
 
@@ -1050,6 +1092,103 @@ function Collect-Results {
 #endregion
 
 #region --------------------------------------------------------------- упаковка
+
+function ConvertTo-HtmlSafe {
+    param([string]$Text)
+    if (-not $Text) { return '' }
+    return ($Text -replace '&', '&amp;' -replace '<', '&lt;' -replace '>', '&gt;' -replace '"', '&quot;')
+}
+
+function Build-Mapping {
+    <#
+        Таблица сопоставления: какой ПК — какой АРМ, его IP и как отчёт называется
+        по Инструкции. Чтобы не путаться при подписании акта.
+        Два файла: CSV (для работы) и HTML (распечатать и подписать).
+    #>
+    param([string]$OutDir)
+
+    $rows = @()
+    foreach ($a in ($script:Arms | Sort-Object Arm)) {
+        $status = 'снят'
+        if (-not $a.Online) { $status = 'нет связи' }
+        elseif (-not $a.Collected) { $status = 'отчёт не сформирован' }
+
+        $reportName = ''
+        if ($a.Collected -and $a.ReportFile) {
+            $reportName = $a.ReportFile
+        } else {
+            $reportName = (Get-SafeFileName (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $a)) + '.html'
+        }
+
+        $rows += [pscustomobject]@{
+            '№ АРМ'        = $a.Arm
+            'Имя ПК'       = $a.Host
+            'IP'           = $a.IP
+            'ИСПДн'        = $a.Ispdn
+            'Размещение'   = $a.Description
+            'Имя отчёта'   = $reportName
+            'Статус'       = $status
+            'Подпись'      = ''
+        }
+    }
+
+    # --- CSV для работы
+    $csv = Join-Path $OutDir 'Сопоставление АРМ.csv'
+    $rows | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8 -Delimiter ';'
+    Write-Log ("Сопоставление: $csv") 'OK'
+
+    # --- HTML для печати
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine('<!DOCTYPE html>')
+    [void]$sb.AppendLine('<html lang="ru"><head><meta charset="utf-8">')
+    [void]$sb.AppendLine('<title>Сопоставление АРМ</title>')
+    [void]$sb.AppendLine('<style>')
+    [void]$sb.AppendLine('body{font-family:"Times New Roman",serif;font-size:12pt;margin:24px;color:#000}')
+    [void]$sb.AppendLine('h1{font-size:14pt;margin:0 0 4px 0}')
+    [void]$sb.AppendLine('p.sub{margin:0 0 16px 0;font-size:11pt}')
+    [void]$sb.AppendLine('table{border-collapse:collapse;width:100%}')
+    [void]$sb.AppendLine('th,td{border:1px solid #000;padding:4px 6px;font-size:10.5pt;vertical-align:top}')
+    [void]$sb.AppendLine('th{background:#e8e8e8;text-align:left}')
+    [void]$sb.AppendLine('td.c{text-align:center}')
+    [void]$sb.AppendLine('tr.bad td{color:#a00}')
+    [void]$sb.AppendLine('@media print{body{margin:10mm}}')
+    [void]$sb.AppendLine('</style></head><body>')
+
+    [void]$sb.AppendLine(('<h1>Сопоставление АРМ: имя компьютера, IP и имя отчёта</h1>'))
+    [void]$sb.AppendLine(('<p class="sub">{0} &nbsp;|&nbsp; сформировано {1}</p>' -f
+        (ConvertTo-HtmlSafe $script:Cfg.OrgName), (Get-Date -Format 'dd.MM.yyyy HH:mm')))
+
+    [void]$sb.AppendLine('<table><thead><tr>')
+    foreach ($h in @('№ АРМ', 'Имя ПК', 'IP', 'ИСПДн', 'Размещение', 'Имя отчёта ScanOVAL', 'Статус', 'Подпись')) {
+        [void]$sb.AppendLine(('<th>{0}</th>' -f (ConvertTo-HtmlSafe $h)))
+    }
+    [void]$sb.AppendLine('</tr></thead><tbody>')
+
+    foreach ($r in $rows) {
+        $cls = ''
+        if ($r.'Статус' -ne 'снят') { $cls = ' class="bad"' }
+        [void]$sb.AppendLine(('<tr{0}>' -f $cls))
+        [void]$sb.AppendLine(('<td class="c">{0}</td>' -f $r.'№ АРМ'))
+        [void]$sb.AppendLine(('<td>{0}</td>' -f (ConvertTo-HtmlSafe $r.'Имя ПК')))
+        [void]$sb.AppendLine(('<td class="c">{0}</td>' -f (ConvertTo-HtmlSafe $r.IP)))
+        [void]$sb.AppendLine(('<td>{0}</td>' -f (ConvertTo-HtmlSafe $r.'ИСПДн')))
+        [void]$sb.AppendLine(('<td>{0}</td>' -f (ConvertTo-HtmlSafe $r.'Размещение')))
+        [void]$sb.AppendLine(('<td>{0}</td>' -f (ConvertTo-HtmlSafe $r.'Имя отчёта')))
+        [void]$sb.AppendLine(('<td class="c">{0}</td>' -f (ConvertTo-HtmlSafe $r.'Статус')))
+        [void]$sb.AppendLine('<td style="width:90px"></td>')
+        [void]$sb.AppendLine('</tr>')
+    }
+
+    [void]$sb.AppendLine('</tbody></table>')
+    [void]$sb.AppendLine(('<p class="sub">Всего АРМ: {0}. Снято отчётов: {1}.</p>' -f
+        $rows.Count, @($rows | Where-Object { $_.'Статус' -eq 'снят' }).Count))
+    [void]$sb.AppendLine('</body></html>')
+
+    $html = Join-Path $OutDir 'Сопоставление АРМ.html'
+    $utf8bom = New-Object System.Text.UTF8Encoding($true)
+    [System.IO.File]::WriteAllText($html, $sb.ToString(), $utf8bom)
+    Write-Log ("Сопоставление для печати: $html") 'OK'
+}
 
 function Build-Act {
     <#
@@ -1205,12 +1344,27 @@ function Build-Package {
     Write-Log ("Упаковано {0} отчётов" -f $made) 'OK'
     Write-Log ("Итоговый архив: $final") 'OK'
 
-    # сводка для отчёта в Минздрав
+    # если IP не определился (например, при -PackageOnly), берём из прошлой сводки
+    $prevPath = Join-Path $finalDir 'Сводка.csv'
+    if (Test-Path -LiteralPath $prevPath) {
+        try {
+            $prevIp = @{}
+            Import-Csv -LiteralPath $prevPath -Encoding UTF8 | ForEach-Object {
+                if ($_.Host -and $_.IP) { $prevIp[$_.Host] = $_.IP }
+            }
+            foreach ($a in $script:Arms) {
+                if (-not $a.IP -and $prevIp.ContainsKey($a.Host)) { $a.IP = $prevIp[$a.Host] }
+            }
+        } catch { }
+    }
+
+    # сводка для отчёта
     $summary = Join-Path $finalDir 'Сводка.csv'
-    $script:Arms | Select-Object Arm, Host, Ispdn, Description, DeployStatus, ScanStatus, Collected, ReportFile |
+    $script:Arms | Select-Object Arm, Host, IP, Ispdn, Description, DeployStatus, ScanStatus, Collected, ReportFile |
         Export-Csv -LiteralPath $summary -NoTypeInformation -Encoding UTF8
     Write-Log ("Сводка: $summary") 'OK'
 
+    Build-Mapping -OutDir $finalDir
     Build-Act -OutDir $finalDir
 }
 
@@ -1260,6 +1414,7 @@ if (-not $script:Arms) {
             $a | Add-Member -NotePropertyName ScanStatus   -NotePropertyValue ''     -Force
             $a | Add-Member -NotePropertyName Collected    -NotePropertyValue $false -Force
             $a | Add-Member -NotePropertyName ReportFile   -NotePropertyValue ''     -Force
+            $a | Add-Member -NotePropertyName IP           -NotePropertyValue ''     -Force
         }
         Write-Log ("АРМ в списке: {0}" -f $script:Arms.Count) 'OK'
         Write-Log ("Первые: " + (($script:Arms | Select-Object -First 5 | ForEach-Object { "№$($_.Arm)/$($_.Host)" }) -join ', '))
@@ -1287,6 +1442,7 @@ if ($PackageOnly) {
         $a | Add-Member -NotePropertyName Online       -NotePropertyValue $true   -Force
         $a | Add-Member -NotePropertyName DeployStatus -NotePropertyValue 'skip'  -Force
         $a | Add-Member -NotePropertyName ScanStatus   -NotePropertyValue 'skip'  -Force
+        $a | Add-Member -NotePropertyName IP           -NotePropertyValue ''      -Force
     }
     Build-Package
     Show-Summary
