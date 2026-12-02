@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+﻿#Requires -Version 4.0
 <#
 .SYNOPSIS
     Массовый анализ защищённости АРМ средством ScanOVAL (ФСТЭК России).
