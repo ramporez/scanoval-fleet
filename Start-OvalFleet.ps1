@@ -221,24 +221,101 @@ function Expand-Name {
     return $out.Trim(' ', '.')
 }
 
+$script:ReportCache = @{}
+
 function Get-ReportStats {
     <#
-        Достаёт из HTML-отчёта ScanOVAL идентификаторы уязвимостей BDU.
-        Нужно для сводки и акта: сколько и каких уязвимостей на АРМ.
+        Разбирает HTML-отчёт ScanOVAL: реквизиты (№ отчёта, № сканирования,
+        профиль, время) и таблицу уровней опасности.
+        Именно эти данные Инструкция требует отражать в акте.
+        Результат кэшируется: отчёт весит несколько мегабайт.
     #>
     param([string]$Path)
 
-    if (-not (Test-Path -LiteralPath $Path)) {
-        return [pscustomobject]@{ Count = 0; Ids = @() }
+    if ($script:ReportCache.ContainsKey($Path)) { return $script:ReportCache[$Path] }
+
+    $res = [pscustomobject]@{
+        Count       = 0
+        Critical    = 0
+        High        = 0
+        Medium      = 0
+        Low         = 0
+        Unavailable = 0
+        TotalRaw    = 0
+        ReportId    = ''
+        ScanId      = ''
+        Profile     = ''
+        Started     = ''
+        Finished    = ''
+        Generated   = ''
     }
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        $script:ReportCache[$Path] = $res
+        return $res
+    }
+
     try {
         $text = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
-        $ids = [regex]::Matches($text, 'BDU:\d{4}-\d{4,5}') |
-               ForEach-Object { $_.Value.ToUpper() } |
-               Sort-Object -Unique
-        return [pscustomobject]@{ Count = @($ids).Count; Ids = @($ids) }
+
+        # --- реквизиты: таблица «ключ — значение»
+        if ($text -match '(?s)<table class="reportInfo">(.*?)</table>') {
+            $infoBlock = $Matches[1]
+            foreach ($row in [regex]::Matches($infoBlock, '(?s)<tr[^>]*>(.*?)</tr>')) {
+                $cells = [regex]::Matches($row.Groups[1].Value, '(?s)<td[^>]*>(.*?)</td>')
+                if ($cells.Count -lt 2) { continue }
+                $key = ($cells[0].Groups[1].Value -replace '<[^>]+>', '').Trim()
+                $val = ($cells[1].Groups[1].Value -replace '<[^>]+>', '').Trim()
+                switch -Regex ($key) {
+                    '^№ отчета'      { $res.ReportId = $val }
+                    '^№ сканирования'{ $res.ScanId = $val }
+                    '^Профиль'       { $res.Profile = $val }
+                    '^Начало'        {
+                        $res.Started = $val
+                        if ($val -match '^(.*?)\s*/\s*(.*)$') {
+                            $res.Started  = $Matches[1].Trim()
+                            $res.Finished = $Matches[2].Trim()
+                        }
+                    }
+                    '^Формирование'  { $res.Generated = $val }
+                }
+            }
+        }
+
+        # --- уровни опасности
+        if ($text -match '(?s)<table class="statTable">(.*?)</table>') {
+            $statBlock = $Matches[1]
+            foreach ($row in [regex]::Matches($statBlock, '(?s)<tr[^>]*>(.*?)</tr>')) {
+                $cells = [regex]::Matches($row.Groups[1].Value, '(?s)<td[^>]*>(.*?)</td>')
+                if ($cells.Count -lt 3) { continue }
+
+                $label = ($cells[0].Groups[1].Value -replace '<[^>]+>', '').Trim()
+                $found = 0
+                $total = 0
+                [void][int]::TryParse(($cells[1].Groups[1].Value -replace '<[^>]+>', '').Trim(), [ref]$found)
+                [void][int]::TryParse(($cells[2].Groups[1].Value -replace '<[^>]+>', '').Trim(), [ref]$total)
+
+                switch -Regex ($label) {
+                    '^Критический' { $res.Critical    = $found }
+                    '^Высокий'     { $res.High        = $found }
+                    '^Средний'     { $res.Medium      = $found }
+                    '^Низкий'      { $res.Low         = $found }
+                    '^Недоступно'  { $res.Unavailable = $found }
+                    '^Всего'       { $res.TotalRaw    = $total; if ($found -gt 0) { $res.Count = $found } }
+                }
+            }
+        }
+
+        # запасной вариант: заголовок «Уязвимости [N]»
+        if ($res.Count -eq 0 -and $text -match '(?s)Уязвимости\s*\[(\d+)\]') {
+            $res.Count = [int]$Matches[1]
+        }
+
+        $script:ReportCache[$Path] = $res
+        return $res
     } catch {
-        return [pscustomobject]@{ Count = 0; Ids = @() }
+        $script:ReportCache[$Path] = $res
+        return $res
     }
 }
 
@@ -1120,15 +1197,33 @@ function Build-Mapping {
             $reportName = (Get-SafeFileName (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $a)) + '.html'
         }
 
+        $st = $null
+        if ($a.Collected -and $a.ReportFile) {
+            $st = Get-ReportStats -Path (Join-Path $script:Cfg.CollectDir $a.ReportFile)
+        }
+        $crit = 0; $high = 0; $med = 0; $low = 0; $total = 0
+        if ($st) {
+            $crit = $st.Critical
+            $high = $st.High
+            $med  = $st.Medium
+            $low  = $st.Low
+            $total = $st.Count
+        }
+
         $rows += [pscustomobject]@{
-            '№ АРМ'        = $a.Arm
-            'Имя ПК'       = $a.Host
-            'IP'           = $a.IP
-            'ИСПДн'        = $a.Ispdn
-            'Размещение'   = $a.Description
-            'Имя отчёта'   = $reportName
-            'Статус'       = $status
-            'Подпись'      = ''
+            '№ АРМ'      = $a.Arm
+            'Имя ПК'     = $a.Host
+            'IP'         = $a.IP
+            'ИСПДн'      = $a.Ispdn
+            'Размещение' = $a.Description
+            'Имя отчёта' = $reportName
+            'Крит.'      = $crit
+            'Выс.'       = $high
+            'Сред.'      = $med
+            'Низ.'       = $low
+            'Всего'      = $total
+            'Статус'     = $status
+            'Подпись'    = ''
         }
     }
 
@@ -1151,7 +1246,7 @@ function Build-Mapping {
     [void]$sb.AppendLine('th{background:#e8e8e8;text-align:left}')
     [void]$sb.AppendLine('td.c{text-align:center}')
     [void]$sb.AppendLine('tr.bad td{color:#a00}')
-    [void]$sb.AppendLine('@media print{body{margin:10mm}}')
+    [void]$sb.AppendLine('@media print{body{margin:8mm} @page{size:A4 landscape;margin:8mm}}')
     [void]$sb.AppendLine('</style></head><body>')
 
     [void]$sb.AppendLine(('<h1>Сопоставление АРМ: имя компьютера, IP и имя отчёта</h1>'))
@@ -1159,7 +1254,7 @@ function Build-Mapping {
         (ConvertTo-HtmlSafe $script:Cfg.OrgName), (Get-Date -Format 'dd.MM.yyyy HH:mm')))
 
     [void]$sb.AppendLine('<table><thead><tr>')
-    foreach ($h in @('№ АРМ', 'Имя ПК', 'IP', 'ИСПДн', 'Размещение', 'Имя отчёта ScanOVAL', 'Статус', 'Подпись')) {
+    foreach ($h in @('№ АРМ', 'Имя ПК', 'IP', 'ИСПДн', 'Размещение', 'Имя отчёта ScanOVAL', 'Крит.', 'Выс.', 'Сред.', 'Низ.', 'Всего', 'Статус', 'Подпись')) {
         [void]$sb.AppendLine(('<th>{0}</th>' -f (ConvertTo-HtmlSafe $h)))
     }
     [void]$sb.AppendLine('</tr></thead><tbody>')
@@ -1174,8 +1269,13 @@ function Build-Mapping {
         [void]$sb.AppendLine(('<td>{0}</td>' -f (ConvertTo-HtmlSafe $r.'ИСПДн')))
         [void]$sb.AppendLine(('<td>{0}</td>' -f (ConvertTo-HtmlSafe $r.'Размещение')))
         [void]$sb.AppendLine(('<td>{0}</td>' -f (ConvertTo-HtmlSafe $r.'Имя отчёта')))
+        [void]$sb.AppendLine(('<td class="c">{0}</td>' -f $r.'Крит.'))
+        [void]$sb.AppendLine(('<td class="c">{0}</td>' -f $r.'Выс.'))
+        [void]$sb.AppendLine(('<td class="c">{0}</td>' -f $r.'Сред.'))
+        [void]$sb.AppendLine(('<td class="c">{0}</td>' -f $r.'Низ.'))
+        [void]$sb.AppendLine(('<td class="c"><b>{0}</b></td>' -f $r.'Всего'))
         [void]$sb.AppendLine(('<td class="c">{0}</td>' -f (ConvertTo-HtmlSafe $r.'Статус')))
-        [void]$sb.AppendLine('<td style="width:90px"></td>')
+        [void]$sb.AppendLine('<td style="width:80px"></td>')
         [void]$sb.AppendLine('</tr>')
     }
 
@@ -1211,17 +1311,25 @@ function Build-Act {
     foreach ($g in $groups) {
         $ispdn = $g.Name
         $rows  = @($g.Group)
-        $allIds = @()
+
+        $sumCrit = 0; $sumHigh = 0; $sumMed = 0; $sumLow = 0; $sumAll = 0
 
         foreach ($r in $rows) {
             $st = Get-ReportStats -Path (Join-Path $script:Cfg.CollectDir $r.ReportFile)
-            $r | Add-Member -NotePropertyName VulnCount -NotePropertyValue $st.Count -Force
-            $allIds += $st.Ids
+            $r | Add-Member -NotePropertyName VulnCount -NotePropertyValue $st.Count    -Force
+            $r | Add-Member -NotePropertyName Crit      -NotePropertyValue $st.Critical -Force
+            $r | Add-Member -NotePropertyName High      -NotePropertyValue $st.High     -Force
+            $r | Add-Member -NotePropertyName Med       -NotePropertyValue $st.Medium   -Force
+            $r | Add-Member -NotePropertyName Low       -NotePropertyValue $st.Low      -Force
+            $sumCrit += $st.Critical
+            $sumHigh += $st.High
+            $sumMed  += $st.Medium
+            $sumLow  += $st.Low
+            $sumAll  += $st.Count
         }
-        $allIds = @($allIds | Sort-Object -Unique)
 
         $conclusion = 'положительное — уязвимостей на АРМ не выявлено'
-        if ($allIds.Count -gt 0) {
+        if ($sumAll -gt 0) {
             $conclusion = 'отрицательное — выявлены уязвимости, требуется устранение'
         }
 
@@ -1246,12 +1354,13 @@ function Build-Act {
         [void]$L.Add('')
         [void]$L.Add('1. Сбор исходной информации и инвентаризация. Обследованы следующие АРМ:')
         [void]$L.Add('')
-        [void]$L.Add(('№ АРМ' + "`t" + 'Имя ПК' + "`t" + 'Размещение' + "`t" + 'Уязвимостей'))
+        [void]$L.Add(('№ АРМ' + "`t" + 'Имя ПК' + "`t" + 'Размещение' + "`t" + 'Крит.' + "`t" + 'Выс.' + "`t" + 'Сред.' + "`t" + 'Низ.' + "`t" + 'Всего'))
         foreach ($r in ($rows | Sort-Object Arm)) {
-            [void]$L.Add(('АРМ №' + $r.Arm + "`t" + $r.Host + "`t" + $r.Description + "`t" + $r.VulnCount))
+            [void]$L.Add(('АРМ №' + $r.Arm + "`t" + $r.Host + "`t" + $r.Description + "`t" + $r.Crit + "`t" + $r.High + "`t" + $r.Med + "`t" + $r.Low + "`t" + $r.VulnCount))
         }
         [void]$L.Add('')
-        [void]$L.Add(('Всего обследовано АРМ: ' + $rows.Count + '. Выявлено уникальных уязвимостей: ' + $allIds.Count + '.'))
+        [void]$L.Add(('Всего обследовано АРМ: ' + $rows.Count + '.'))
+        [void]$L.Add(('Выявлено уязвимостей: критических — ' + $sumCrit + ', высокого уровня — ' + $sumHigh + ', среднего — ' + $sumMed + ', низкого — ' + $sumLow + '. Всего: ' + $sumAll + '.'))
         [void]$L.Add('')
         [void]$L.Add('2. Первичный анализ уязвимостей: внутреннее сканирование (С2) выполнено')
         [void]$L.Add('локально на каждом АРМ с использованием учётной записи администратора,')
@@ -1283,7 +1392,7 @@ function Build-Act {
         $path  = Join-Path $OutDir $fname
         [System.IO.File]::WriteAllText($path, $rtf.ToString(), [System.Text.Encoding]::ASCII)
         $made++
-        Write-Log ("АКТ: {0} (уязвимостей: {1})" -f $fname, $allIds.Count) 'OK'
+        Write-Log ("АКТ: {0} (уязвимостей: {1}, из них критических: {2})" -f $fname, $sumAll, $sumCrit) 'OK'
     }
 
     Write-Log ("Актов сформировано: {0}" -f $made) 'OK'
