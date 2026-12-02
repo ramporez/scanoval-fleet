@@ -324,54 +324,101 @@ function Close-ModalDialogs {
 }
 
 function Set-FileDialogPath {
+    <#
+        Вводит путь в диалог выбора файла.
+        В стандартном диалоге Windows поле «Имя файла» — это ComboBox
+        с AutomationId 1148, а внутри него Edit. Искать сразу Edit с этим
+        идентификатором бесполезно: он принадлежит ComboBox.
+    #>
     param(
         [System.Windows.Automation.AutomationElement]$DialogRoot,
         [string]$Path
     )
 
-    # поле «Имя файла» — обычно Edit с AutomationId 1148
-    $edit = $null
+    $target = $null
+    $kind = ''
+
+    $cId   = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, '1148')
+    $cCombo = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::ComboBox)
+    $cEdit  = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Edit)
+
+    # 1) ComboBox 1148 — поле имени файла в стандартном диалоге
     try {
-        $nodes = Get-Tree -Root $DialogRoot -MaxDepth 8
-        $edit = ($nodes | Where-Object { $_.Type -eq 'Edit' -and $_.AutoId -eq '1148' } | Select-Object -First 1).Element
-        if (-not $edit) {
-            $edit = ($nodes | Where-Object { $_.Type -eq 'Edit' -and $_.Name -match 'имя файла|file name' } | Select-Object -First 1).Element
-        }
-        if (-not $edit) {
-            $edit = ($nodes | Where-Object { $_.Type -eq 'Edit' } | Select-Object -Last 1).Element
-        }
+        $combo = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($cId, $cCombo)))
+        if ($combo) { $target = $combo; $kind = 'ComboBox 1148' }
     } catch { }
 
-    if ($edit) {
+    # 2) Edit с тем же идентификатором
+    if (-not $target) {
         try {
-            $vp = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+            $ed = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($cId, $cEdit)))
+            if ($ed) { $target = $ed; $kind = 'Edit 1148' }
+        } catch { }
+    }
+
+    # 3) по подписи «Имя файла»
+    if (-not $target) {
+        try {
+            $nodes = Get-Tree -Root $DialogRoot -MaxDepth 8
+            $n = $nodes | Where-Object {
+                ($_.Type -eq 'Edit' -or $_.Type -eq 'ComboBox') -and $_.Name -match '(?i)имя файла|file name'
+            } | Select-Object -First 1
+            if ($n) { $target = $n.Element; $kind = 'по подписи' }
+        } catch { }
+    }
+
+    # 4) последнее поле ввода
+    if (-not $target) {
+        try {
+            $nodes = Get-Tree -Root $DialogRoot -MaxDepth 8
+            $n = $nodes | Where-Object { $_.Type -eq 'Edit' } | Select-Object -Last 1
+            if ($n) { $target = $n.Element; $kind = 'последний Edit' }
+        } catch { }
+    }
+
+    if (-not $target) {
+        Write-Log '  поле имени файла не найдено — ввожу с клавиатуры' 'WARN'
+        [System.Windows.Forms.SendKeys]::SendWait($Path)
+    } else {
+        $done = $false
+        try {
+            $vp = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
             $vp.SetValue($Path)
-            Write-Log ("  путь введён: {0}" -f $Path)
-        } catch {
+            Write-Log ("  путь введён ({0}): {1}" -f $kind, $Path)
+            $done = $true
+        } catch { }
+
+        if (-not $done) {
             try {
-                $edit.SetFocus()
+                $target.SetFocus()
+                Start-Sleep -Milliseconds 200
                 [System.Windows.Forms.SendKeys]::SendWait('^a')
                 [System.Windows.Forms.SendKeys]::SendWait($Path)
-                Write-Log '  путь введён через клавиатуру'
+                Write-Log ("  путь введён клавиатурой ({0})" -f $kind)
+                $done = $true
             } catch {
                 Write-Log ("  не удалось ввести путь: {0}" -f $_.Exception.Message) 'ERR'
                 return $false
             }
         }
-    } else {
-        Write-Log '  поле имени файла не найдено — пробую клавиатуру' 'WARN'
-        [System.Windows.Forms.SendKeys]::SendWait($Path)
     }
 
-    Start-Sleep -Milliseconds 300
+    Start-Sleep -Milliseconds 400
 
     # кнопка подтверждения
-    $ok = Find-Element -Root $DialogRoot -NamePattern '^(Открыть|Сохранить|Open|Save)$' -TypeName 'Button' -TimeoutSec 5
+    $ok = $null
+    try {
+        $bName = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, 'Открыть')
+        $bType = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Button)
+        $ok = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($bName, $bType)))
+    } catch { }
+
     if ($ok) {
         [void](Invoke-Element -Element $ok)
     } else {
         [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
     }
+
     Start-Sleep -Milliseconds 500
     return $true
 }
