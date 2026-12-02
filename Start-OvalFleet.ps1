@@ -979,6 +979,33 @@ function Start-RemoteScan {
 
     $remoteDir = $script:Cfg.RemoteWorkDir
     $jobLocal  = Join-Path $script:Cfg.CollectDir ("job_{0}.json" -f $Computer)
+
+    # --- чистим следы прошлой попытки.
+    # Без этого старый status.txt с «FAILED» заставляет скрипт решить, что агент
+    # уже упал, и следующая попытка стартует через секунду, накладываясь на живую.
+    if (-not $script:Cfg.DryRun) {
+        try {
+            $outDir = Join-Path $remoteDir 'out'
+            Invoke-RemoteFileSystem -Computer $Computer -RemoteDir $outDir -Action {
+                param($root)
+                foreach ($f in @('status.txt', 'runner.log')) {
+                    $p = Join-Path $root $f
+                    if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+                }
+                Get-ChildItem -LiteralPath $root -Filter '*.html' -File -ErrorAction SilentlyContinue |
+                    Remove-Item -Force -ErrorAction SilentlyContinue
+            } | Out-Null
+        } catch {
+            Write-Log ("{0}: не удалось очистить прошлые результаты — {1}" -f $Computer, $_.Exception.Message) 'WARN'
+        }
+
+        # зависший ScanOVAL от прошлой попытки блокирует запуск нового экземпляра
+        if ($script:Cfg.Transport -eq 'PsExec') {
+            try { $null = Invoke-PsExec -Computer $Computer -Arguments 'taskkill /IM ScanOVAL.exe /F' -Wait -TimeoutSec 60 } catch { }
+            Start-Sleep -Seconds 2
+        }
+    }
+
     New-JobFile -Computer $Computer -Arm $Arm -LocalJobPath $jobLocal
 
     # job.json кладём на хост

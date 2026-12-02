@@ -67,6 +67,14 @@ Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
+# запасной способ нажатия — клик мышью по координатам кнопки
+if (-not ('W32Mouse.Native' -as [type])) {
+    Add-Type -Namespace W32Mouse -Name Native -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+[DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, int dwExtraInfo);
+'@
+}
+
 $AE = [System.Windows.Automation.AutomationElement]
 $TS = [System.Windows.Automation.TreeScope]
 $CT = [System.Windows.Automation.ControlType]
@@ -205,6 +213,11 @@ function Find-ControlButton {
 }
 
 function Invoke-Element {
+    <#
+        Нажимает элемент. WPF-кнопки ScanOVAL ведут себя по-разному:
+        часть поддерживает InvokePattern, часть — нет. Пробуем по очереди,
+        последний вариант — клик мышью по координатам.
+    #>
     param([System.Windows.Automation.AutomationElement]$Element)
 
     if (-not $Element) { return $false }
@@ -213,6 +226,7 @@ function Invoke-Element {
     try {
         $p = $Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
         $p.Invoke()
+        Write-Log '    нажато (InvokePattern)'
         return $true
     } catch { }
 
@@ -220,17 +234,32 @@ function Invoke-Element {
     try {
         $p = $Element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
         $p.Select()
+        Write-Log '    нажато (SelectionItemPattern)'
         return $true
     } catch { }
 
-    # 3) фокус + Enter
+    # 3) клик мышью по центру кнопки
+    try {
+        $pt = $Element.GetClickablePoint()
+        [void][W32Mouse.Native]::SetCursorPos([int]$pt.X, [int]$pt.Y)
+        Start-Sleep -Milliseconds 250
+        [W32Mouse.Native]::mouse_event(0x0002, 0, 0, 0, 0)
+        Start-Sleep -Milliseconds 60
+        [W32Mouse.Native]::mouse_event(0x0004, 0, 0, 0, 0)
+        Write-Log ("    нажато (клик мышью в {0},{1})" -f [int]$pt.X, [int]$pt.Y)
+        return $true
+    } catch { }
+
+    # 4) фокус + Enter
     try {
         $Element.SetFocus()
         Start-Sleep -Milliseconds 200
         [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+        Write-Log '    нажато (фокус + Enter)'
         return $true
     } catch { }
 
+    Write-Log '    нажать не удалось ни одним способом' 'ERR'
     return $false
 }
 
@@ -428,6 +457,10 @@ if (-not (Test-Path -LiteralPath $script:OutDir)) {
 }
 $script:LogPath    = Join-Path $script:OutDir 'runner.log'
 $script:StatusPath = Join-Path $script:OutDir 'status.txt'
+
+# лог ведём заново: иначе он копит записи всех запусков и в нём не разобраться
+try { Set-Content -LiteralPath $script:LogPath -Value '' -Encoding UTF8 -ErrorAction SilentlyContinue } catch { }
+
 Set-Status 'RUNNING'
 
 $reportPath = Join-Path $script:OutDir $jobData.ReportFile
