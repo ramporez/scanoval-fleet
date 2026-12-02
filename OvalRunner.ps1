@@ -383,6 +383,20 @@ try {
     $win = Wait-Window -ProcessId $proc.Id -TimeoutSec 120
     if (-not $win) {
         Write-Log 'Главное окно не появилось за 120 с' 'ERR'
+        # диагностика: что реально запущено и в какой сессии
+        try {
+            $mySession = (Get-Process -Id $PID).SessionId
+            Write-Log ("  сессия агента: {0}" -f $mySession)
+            $procs = @(Get-Process -Name 'ScanOVAL' -ErrorAction SilentlyContinue)
+            if ($procs.Count -eq 0) {
+                Write-Log '  процесса ScanOVAL нет — вероятно, не запустился'
+            } else {
+                foreach ($pr in $procs) {
+                    Write-Log ("  ScanOVAL PID={0} сессия={1} окно={2} отвечает={3}" -f $pr.Id, $pr.SessionId, $pr.MainWindowHandle, $pr.Responding)
+                }
+            }
+            Write-Log ("  интерактивных сессий на машине: " + (@(quser 2>$null).Count))
+        } catch { }
         Set-Status 'FAILED: no main window'
         exit 4
     }

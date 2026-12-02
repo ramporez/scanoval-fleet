@@ -1035,12 +1035,14 @@ function Wait-RemoteScan {
 
         if ($state.Report) {
             Start-Sleep -Seconds 2   # дать программе дописать файл
-            return $true
+            return [pscustomobject]@{ Ok = $true; Reason = '' }
         }
-        if ($state.Status -match 'FAILED') { return $false }
+        if ($state.Status -match 'FAILED') {
+            return [pscustomobject]@{ Ok = $false; Reason = ('агент сообщил об ошибке: ' + $state.Status.Trim()) }
+        }
         Start-Sleep -Seconds 10
     }
-    return $done
+    return [pscustomobject]@{ Ok = $false; Reason = ("отчёт не появился за $TimeoutMin мин") }
 }
 
 function Invoke-FleetScan {
@@ -1059,13 +1061,13 @@ function Invoke-FleetScan {
         Write-Log ("--- {0} ({1}) ---" -f $a.Host, (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $a))
         try {
             Start-RemoteScan -Computer $a.Host -Arm $a
-            $ok = Wait-RemoteScan -Computer $a.Host -Arm $a -TimeoutMin $script:Cfg.TimeoutMin
-            if ($ok) {
+            $res = Wait-RemoteScan -Computer $a.Host -Arm $a -TimeoutMin $script:Cfg.TimeoutMin
+            if ($res.Ok) {
                 $a.ScanStatus = 'OK'
                 Write-Log ("{0}: отчёт получен" -f $a.Host) 'OK'
             } else {
-                $a.ScanStatus = 'TIMEOUT'
-                Write-Log ("{0}: отчёт не появился за {1} мин" -f $a.Host, $script:Cfg.TimeoutMin) 'ERR'
+                $a.ScanStatus = 'FAILED'
+                Write-Log ("{0}: {1}" -f $a.Host, $res.Reason) 'ERR'
             }
         } catch {
             $a.ScanStatus = 'ERROR'
@@ -1153,14 +1155,20 @@ function Collect-Results {
         try {
             $got = Invoke-RemoteFileSystem -Computer $a.Host -RemoteDir $outDir -Action {
                 param($root)
-                $src = Join-Path $root $reportName
-                if (-not (Test-Path -LiteralPath $src)) { return $false }
-                Copy-Item -LiteralPath $src -Destination (Join-Path $dest $reportName) -Force
 
+                # логи и статус забираем всегда: они нужны как раз тогда, когда отчёта нет
                 $rlog = Join-Path $root 'runner.log'
                 if (Test-Path -LiteralPath $rlog) {
                     Copy-Item -LiteralPath $rlog -Destination (Join-Path $dest ("runner_{0}.log" -f $a.Host)) -Force
                 }
+                $stf = Join-Path $root 'status.txt'
+                if (Test-Path -LiteralPath $stf) {
+                    Copy-Item -LiteralPath $stf -Destination (Join-Path $dest ("status_{0}.txt" -f $a.Host)) -Force
+                }
+
+                $src = Join-Path $root $reportName
+                if (-not (Test-Path -LiteralPath $src)) { return $false }
+                Copy-Item -LiteralPath $src -Destination (Join-Path $dest $reportName) -Force
                 return $true
             }
         } catch {
