@@ -217,9 +217,11 @@ function Get-SafeFileName {
 
 function Expand-Name {
     <#
-        Подставляет в шаблон имя учреждения, ИСПДн и номер АРМ.
-        Токены: {org}, {ispdn}, {arm} (и {0} для совместимости).
+        Подставляет в шаблон имя учреждения, ИСПДн, номер АРМ и имя машины.
+        Токены: {org}, {ispdn}, {arm}, {host}, {ip} (и {0} для совместимости).
         По инструкции имя отчёта: «ГБУЗ НО «учреждение». ИСПДн. АРМ №N».
+        {host} и {ip} в шаблон по умолчанию не входят — это для внутренних
+        прогонов, когда нужно видеть, с какой машины снят отчёт.
     #>
     param(
         [string]$Template,
@@ -235,10 +237,18 @@ function Expand-Name {
     $num = ''
     if ($Arm) { $num = [string]$Arm.Arm }
 
+    $hostName = ''
+    if ($Arm -and $Arm.PSObject.Properties['Host'] -and $Arm.Host) { $hostName = [string]$Arm.Host }
+
+    $addr = ''
+    if ($Arm -and $Arm.PSObject.Properties['IP'] -and $Arm.IP) { $addr = [string]$Arm.IP }
+
     $out = $Template
     $out = $out.Replace('{org}',   $org)
     $out = $out.Replace('{ispdn}', $ispdn)
     $out = $out.Replace('{arm}',   $num)
+    $out = $out.Replace('{host}',  $hostName)
+    $out = $out.Replace('{ip}',    $addr)
     $out = $out.Replace('{0}',     $num)
 
     # пустая часть не должна оставлять двойных точек и пробелов
@@ -574,6 +584,41 @@ function ConvertFrom-ArmXlsx {
     }
 }
 
+function Get-RemoteComputerName {
+    <#
+        Настоящее имя компьютера, к которому подключились.
+        Нужно для проверки личности: в отчёте ScanOVAL имени компьютера нет,
+        поэтому перепутанную машину иначе не заметить — отчёт ушёл бы с чужими
+        данными под именем другого АРМ.
+        Сначала через CIM, затем через PsExec: пишем %COMPUTERNAME% в файл на C$.
+    #>
+    param([string]$Target)
+
+    try {
+        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ComputerName $Target -ErrorAction Stop
+        if ($cs -and $cs.Name) { return [string]$cs.Name }
+    } catch { }
+
+    try {
+        $workDir = $script:Cfg.RemoteWorkDir
+        $outDir  = Join-Path $workDir 'out'
+        $cmd = 'cmd.exe /c "if not exist "' + $outDir + '" mkdir "' + $outDir + '" & echo %COMPUTERNAME%> "' + (Join-Path $outDir 'hostname.txt') + '""'
+        $null = Invoke-PsExec -Computer $Target -Arguments $cmd -Wait -TimeoutSec 60
+        Start-Sleep -Seconds 1
+
+        $drive = $workDir.Substring(0, 1)
+        $rest  = $workDir.Substring(2)
+        $unc   = "\\$Target\$drive`$\$rest\out\hostname.txt"
+
+        if (Test-Path -LiteralPath $unc) {
+            $name = (Get-Content -LiteralPath $unc -Raw -ErrorAction SilentlyContinue)
+            if ($name) { return $name.Trim() }
+        }
+    } catch { }
+
+    return ''
+}
+
 function Import-ArmList {
     param([string]$Path, [string]$Pattern)
 
@@ -624,6 +669,7 @@ function Import-ArmList {
         $colHost = -1
         $colIspdn = -1
         $colDesc = -1
+        $colIp   = -1
 
         for ($c = 0; $c -lt $header.Count; $c++) {
             $h = ([string]$header[$c]).ToLower()
@@ -631,6 +677,7 @@ function Import-ArmList {
             if ($colHost -lt 0 -and $h -match 'пк|компьютер|имя|host') { $colHost = $c }
             if ($colIspdn -lt 0 -and $h -match 'испдн|асу|кии|систем') { $colIspdn = $c }
             if ($colDesc -lt 0 -and $h -match 'описание|размещ|кабинет|функционал') { $colDesc = $c }
+            if ($colIp   -lt 0 -and $h -match '^ip|ip\b|адрес') { $colIp = $c }
         }
         if ($colArm -lt 0) { $colArm = 0 }
 
@@ -656,11 +703,18 @@ function Import-ArmList {
                 $ispdn = ([string]$row[$colIspdn]).Trim()
             }
 
+            $addrList = ''
+            if ($colIp -ge 0 -and $colIp -lt $row.Count) {
+                $addrList = ([string]$row[$colIp]).Trim()
+                if ($addrList -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { $addrList = '' }
+            }
+
             $arms += [pscustomobject]@{
                 Arm         = [int]$armRaw
                 Host        = $hostName
                 Ispdn       = $ispdn
                 Description = $desc
+                IpList      = $addrList
                 Source      = 'file'
             }
         }
@@ -1128,8 +1182,8 @@ function Invoke-FleetScan {
             }
 
             try {
-                Start-RemoteScan -Computer $a.Host -Arm $a
-                $res = Wait-RemoteScan -Computer $a.Host -Arm $a -TimeoutMin $script:Cfg.TimeoutMin
+                Start-RemoteScan -Computer (Get-ArmTarget -Arm $a) -Arm $a
+                $res = Wait-RemoteScan -Computer (Get-ArmTarget -Arm $a) -Arm $a -TimeoutMin $script:Cfg.TimeoutMin
                 if ($res.Ok) {
                     $a.ScanStatus = 'OK'
                     Write-Log ("{0}: отчёт получен" -f $a.Host) 'OK'
@@ -1150,7 +1204,7 @@ function Invoke-FleetScan {
 
         # чистим задачу
         if ($script:Cfg.Transport -eq 'WinRM') {
-            try { Unregister-ScheduledTask -TaskName 'ScanOVAL-Fleet' -ComputerName $a.Host -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+            try { Unregister-ScheduledTask -TaskName 'ScanOVAL-Fleet' -ComputerName (Get-ArmTarget -Arm $a) -Confirm:$false -ErrorAction SilentlyContinue } catch { }
         }
     }
 }
@@ -1158,6 +1212,19 @@ function Invoke-FleetScan {
 #endregion
 
 #region ---------------------------------------------------------------- раскатка
+
+function Get-ArmTarget {
+    <#
+        Адрес для подключения к АРМ: IP из списка, если он заполнен,
+        иначе имя компьютера. Имена в этой сети иногда разрешаются
+        в чужие адреса, поэтому IP надёжнее.
+    #>
+    param([pscustomobject]$Arm)
+
+    if ($Arm -and $Arm.PSObject.Properties['IpList'] -and $Arm.IpList) { return [string]$Arm.IpList }
+    if ($Arm) { return [string]$Arm.Host }
+    return ''
+}
 
 function Deploy-Fleet {
     Write-Step 'Раскатка и проверка доступности'
@@ -1169,8 +1236,18 @@ function Deploy-Fleet {
         $c = $a.Host
         Write-Log ("--- {0} ({1}) ---" -f $c, (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $a))
 
-        # адрес берём из самого TCP-соединения: он точный и не зависит от DNS
-        $peer = Get-TcpPeerAddress -Computer $c -Port 445
+        # если в списке есть IP — подключаемся по нему: имена в этой сети
+        # иногда разрешаются в чужие адреса
+        $target = $c
+        if ($a.PSObject.Properties['IpList'] -and $a.IpList) { $target = $a.IpList }
+
+        $peer = Get-TcpPeerAddress -Computer $target -Port 445
+
+        if (-not $peer -and $target -ne $c) {
+            Write-Log ("{0}: по адресу {1} не отвечает, пробую по имени" -f $c, $target) 'WARN'
+            $peer = Get-TcpPeerAddress -Computer $c -Port 445
+            if ($peer) { $target = $c }
+        }
 
         if (-not $peer) {
             $a.Online = $false
@@ -1183,6 +1260,21 @@ function Deploy-Fleet {
 
         $a.IP = $peer
 
+        # --- проверка личности: подключились к той машине, что в списке?
+        $realName = Get-RemoteComputerName -Target $target
+        if ($realName) {
+            $a | Add-Member -NotePropertyName RealName -NotePropertyValue $realName -Force
+            if ($realName -ne $c) {
+                $a.Online = $false
+                $a.DeployStatus = 'WRONGHOST'
+                Write-Log ("{0}: ПОДМЕНА — по адресу {1} отвечает компьютер «{2}», а в списке «{3}». Пропускаю." -f $c, $peer, $realName, $c) 'ERR'
+                continue
+            }
+            Write-Log ("{0}: имя на машине совпало ({1})" -f $c, $realName)
+        } else {
+            Write-Log ("{0}: не удалось узнать имя машины — продолжаю без проверки" -f $c) 'WARN'
+        }
+
         if ($script:Cfg.DryRun) {
             $a.Online = $true
             $a.DeployStatus = 'DRY'
@@ -1190,14 +1282,14 @@ function Deploy-Fleet {
             continue
         }
 
-        $copied = Copy-PayloadToHost -Computer $c -StagePath $stage -Names $names -RemoteDir $script:Cfg.RemoteWorkDir
+        $copied = Copy-PayloadToHost -Computer $target -StagePath $stage -Names $names -RemoteDir $script:Cfg.RemoteWorkDir
         if (-not $copied) {
             $a.Online = $false
             $a.DeployStatus = 'COPYFAIL'
             continue
         }
 
-        $null = Install-ScanOval -Computer $c
+        $null = Install-ScanOval -Computer $target
         $a.Online = $true
         $a.DeployStatus = 'OK'
         Write-Log ("{0}: дистрибутив разложен" -f $c) 'OK'
@@ -1227,7 +1319,7 @@ function Collect-Results {
 
         $got = $false
         try {
-            $got = Invoke-RemoteFileSystem -Computer $a.Host -RemoteDir $outDir -Action {
+            $got = Invoke-RemoteFileSystem -Computer (Get-ArmTarget -Arm $a) -RemoteDir $outDir -Action {
                 param($root)
 
                 # логи и статус забираем всегда: они нужны как раз тогда, когда отчёта нет
@@ -1308,9 +1400,20 @@ function Build-Mapping {
             $total = $st.Count
         }
 
+        # проверка личности: совпало ли имя на машине с тем, что в списке
+        $realName = ''
+        if ($a.PSObject.Properties['RealName'] -and $a.RealName) { $realName = [string]$a.RealName }
+
+        $check = 'не проверено'
+        if ($realName) {
+            if ($realName -eq $a.Host) { $check = 'совпало' } else { $check = 'ПОДМЕНА' }
+        }
+        if ($a.PSObject.Properties['DeployStatus'] -and $a.DeployStatus -eq 'WRONGHOST') { $check = 'ПОДМЕНА' }
+
         $rows += [pscustomobject]@{
             '№ АРМ'      = $a.Arm
             'Имя ПК'     = $a.Host
+            'Имя на машине' = $realName
             'IP'         = $a.IP
             'ИСПДн'      = $a.Ispdn
             'Размещение' = $a.Description
@@ -1320,6 +1423,7 @@ function Build-Mapping {
             'Сред.'      = $med
             'Низ.'       = $low
             'Всего'      = $total
+            'Проверка'   = $check
             'Статус'     = $status
             'Подпись'    = ''
         }
@@ -1352,14 +1456,14 @@ function Build-Mapping {
         (ConvertTo-HtmlSafe $script:Cfg.OrgName), (Get-Date -Format 'dd.MM.yyyy HH:mm')))
 
     [void]$sb.AppendLine('<table><thead><tr>')
-    foreach ($h in @('№ АРМ', 'Имя ПК', 'IP', 'ИСПДн', 'Размещение', 'Имя отчёта ScanOVAL', 'Крит.', 'Выс.', 'Сред.', 'Низ.', 'Всего', 'Статус', 'Подпись')) {
+    foreach ($h in @('№ АРМ', 'Имя ПК', 'IP', 'ИСПДн', 'Размещение', 'Имя отчёта ScanOVAL', 'Крит.', 'Выс.', 'Сред.', 'Низ.', 'Всего', 'Проверка', 'Статус', 'Подпись')) {
         [void]$sb.AppendLine(('<th>{0}</th>' -f (ConvertTo-HtmlSafe $h)))
     }
     [void]$sb.AppendLine('</tr></thead><tbody>')
 
     foreach ($r in $rows) {
         $cls = ''
-        if ($r.'Статус' -ne 'снят') { $cls = ' class="bad"' }
+        if ($r.'Статус' -ne 'снят' -or $r.'Проверка' -eq 'ПОДМЕНА') { $cls = ' class="bad"' }
         [void]$sb.AppendLine(('<tr{0}>' -f $cls))
         [void]$sb.AppendLine(('<td class="c">{0}</td>' -f $r.'№ АРМ'))
         [void]$sb.AppendLine(('<td>{0}</td>' -f (ConvertTo-HtmlSafe $r.'Имя ПК')))
@@ -1372,6 +1476,7 @@ function Build-Mapping {
         [void]$sb.AppendLine(('<td class="c">{0}</td>' -f $r.'Сред.'))
         [void]$sb.AppendLine(('<td class="c">{0}</td>' -f $r.'Низ.'))
         [void]$sb.AppendLine(('<td class="c"><b>{0}</b></td>' -f $r.'Всего'))
+        [void]$sb.AppendLine(('<td class="c">{0}</td>' -f (ConvertTo-HtmlSafe $r.'Проверка')))
         [void]$sb.AppendLine(('<td class="c">{0}</td>' -f (ConvertTo-HtmlSafe $r.'Статус')))
         [void]$sb.AppendLine('<td style="width:80px"></td>')
         [void]$sb.AppendLine('</tr>')
@@ -1583,7 +1688,7 @@ function Build-Package {
 
     # сводка для отчёта
     $summary = Join-Path $finalDir 'Сводка.csv'
-    $script:Arms | Select-Object Arm, Host, IP, Ispdn, Description, DeployStatus, ScanStatus, Collected, ReportFile |
+    $script:Arms | Select-Object Arm, Host, RealName, IP, IpList, Ispdn, Description, DeployStatus, ScanStatus, Collected, ReportFile |
         Export-Csv -LiteralPath $summary -NoTypeInformation -Encoding UTF8
     Write-Log ("Сводка: $summary") 'OK'
 
@@ -1638,6 +1743,10 @@ if (-not $script:Arms) {
             $a | Add-Member -NotePropertyName Collected    -NotePropertyValue $false -Force
             $a | Add-Member -NotePropertyName ReportFile   -NotePropertyValue ''     -Force
             $a | Add-Member -NotePropertyName IP           -NotePropertyValue ''     -Force
+            $a | Add-Member -NotePropertyName RealName     -NotePropertyValue ''     -Force
+            if (-not $a.PSObject.Properties['IpList']) {
+                $a | Add-Member -NotePropertyName IpList   -NotePropertyValue ''     -Force
+            }
         }
         Write-Log ("АРМ в списке: {0}" -f $script:Arms.Count) 'OK'
         Write-Log ("Первые: " + (($script:Arms | Select-Object -First 5 | ForEach-Object { "№$($_.Arm)/$($_.Host)" }) -join ', '))
@@ -1666,6 +1775,10 @@ if ($PackageOnly) {
         $a | Add-Member -NotePropertyName DeployStatus -NotePropertyValue 'skip'  -Force
         $a | Add-Member -NotePropertyName ScanStatus   -NotePropertyValue 'skip'  -Force
         $a | Add-Member -NotePropertyName IP           -NotePropertyValue ''      -Force
+        $a | Add-Member -NotePropertyName RealName     -NotePropertyValue ''      -Force
+        if (-not $a.PSObject.Properties['IpList']) {
+            $a | Add-Member -NotePropertyName IpList   -NotePropertyValue ''      -Force
+        }
     }
     Build-Package
     Show-Summary
