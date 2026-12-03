@@ -418,6 +418,23 @@ function Set-FileDialogPath {
         if ($target) { $kind = 'Edit 1148' }
     } catch { }
 
+    # своё окно приложения: поле ищем по классу Edit, затем по типу Edit
+    if (-not $target) {
+        try {
+            $nodes = Get-Tree -Root $DialogRoot -MaxDepth 10
+            $n = $nodes | Where-Object { $_.Class -eq 'Edit' -and $_.Name -notmatch '(?i)поле поиска|search' } | Select-Object -First 1
+            if ($n) { $target = $n.Element; $kind = 'Edit по классу' }
+        } catch { }
+    }
+
+    if (-not $target) {
+        try {
+            $cT = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Edit)
+            $target = $DialogRoot.FindFirst($TS::Descendants, $cT)
+            if ($target) { $kind = 'Edit по типу' }
+        } catch { }
+    }
+
     if (-not $target) {
         Write-Log '  поле имени файла не найдено' 'ERR'
         Write-Tree -Caption 'диалог без поля имени файла' -Root $DialogRoot
@@ -447,8 +464,17 @@ function Set-FileDialogPath {
         $ok = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($cId1, $cBtn)))
     } catch { }
 
+    # своё окно приложения: ищем кнопку по подписи
     if (-not $ok) {
-        Write-Log '  кнопка «Открыть» не найдена' 'ERR'
+        try {
+            $nodes = Get-Tree -Root $DialogRoot -MaxDepth 10
+            $n = $nodes | Where-Object { $_.Type -eq 'Button' -and $_.Name -match '(?i)^(сохран|открыт|экспорт|ok|готово)' } | Select-Object -First 1
+            if ($n) { $ok = $n.Element }
+        } catch { }
+    }
+
+    if (-not $ok) {
+        Write-Log '  кнопка подтверждения не найдена' 'ERR'
         Write-Tree -Caption 'диалог без кнопки подтверждения' -Root $DialogRoot
         return $false
     }
@@ -514,6 +540,54 @@ function Get-FileDialog {
         } catch { }
 
         Start-Sleep -Milliseconds 500
+    }
+    return $null
+}
+
+function Get-TopWindowList {
+    <#
+        Все окна верхнего уровня с дескрипторами. Нужно, чтобы поймать новое
+        окно по факту появления, а не угадывать его заголовок или класс.
+    #>
+    $res = @()
+    try {
+        $all = $AE::RootElement.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)
+        foreach ($w in $all) {
+            try {
+                $h = [IntPtr]$w.Current.NativeWindowHandle
+                if ($h -eq [IntPtr]::Zero) { continue }
+                $res += [pscustomobject]@{
+                    Handle  = $h
+                    Name    = $w.Current.Name
+                    Class   = $w.Current.ClassName
+                    Pid     = $w.Current.ProcessId
+                    Element = $w
+                }
+            } catch { }
+        }
+    } catch { }
+    return $res
+}
+
+function Wait-NewWindow {
+    <#
+        Ждёт появления окна, которого не было в списке $Before.
+        Работает независимо от того, стандартный это диалог или своё окно
+        приложения: важно только, что оно новое.
+    #>
+    param([object[]]$Before, [int]$TimeoutSec = 30)
+
+    $known = @($Before | ForEach-Object { $_.Handle })
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+
+    while ((Get-Date) -lt $deadline) {
+        foreach ($w in (Get-TopWindowList)) {
+            if ($known -notcontains $w.Handle) {
+                Write-Log ("  новое окно: '{0}' cls={1} PID={2}" -f $w.Name, $w.Class, $w.Pid)
+                return $w.Element
+            }
+        }
+        Start-Sleep -Milliseconds 700
     }
     return $null
 }
@@ -811,18 +885,31 @@ try {
         throw 'кнопка сохранения отчёта недоступна'
     }
 
+    # ловим любое новое окно: не угадываем ни заголовок, ни класс
+    $before = @(Get-TopWindowList)
+
     [void](Invoke-Element -Element $saveBtn)
     Start-Sleep -Seconds 2
+    Dismiss-AccessPrompt
 
-    $dlg = Get-FileDialog -TimeoutSec 20
-    if ($dlg) {
-        Write-Log 'Диалог сохранения открыт'
-        [void](Set-FileDialogPath -DialogRoot $dlg -Path $reportPath)
-    } else {
+    $dlg = Wait-NewWindow -Before $before -TimeoutSec 10
+    if (-not $dlg) {
+        Write-Log '  окно не появилось после InvokePattern — пробую клик мышью' 'WARN'
+        [void](Invoke-Element -Element $saveBtn -ForceMouse)
+        Start-Sleep -Seconds 2
+        Dismiss-AccessPrompt
+        $dlg = Wait-NewWindow -Before $before -TimeoutSec 15
+    }
+
+    if (-not $dlg) {
         Write-Tree -Caption 'после нажатия кнопки отчёта' -Root $win
         Write-TopWindows -Caption 'после нажатия кнопки отчёта'
-        throw 'диалог сохранения отчёта не открылся'
+        throw 'окно сохранения отчёта не открылось'
     }
+
+    Write-Log 'Окно сохранения открыто'
+    Write-Tree -Caption 'окно сохранения' -Root $dlg
+    [void](Set-FileDialogPath -DialogRoot $dlg -Path $reportPath)
 
     # --- проверка результата
     $okDeadline = (Get-Date).AddMinutes(5)
