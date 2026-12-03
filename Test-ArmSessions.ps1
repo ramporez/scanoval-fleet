@@ -5,41 +5,39 @@
 
 .DESCRIPTION
     Для каждой машины:
+      - определяет адрес: сначала из списка (колонка IP), иначе по имени;
       - проверяет доступность по порту 445;
       - запрашивает сессии через quser /server;
       - смотрит, запущен ли LogonUI.exe в сессии пользователя.
 
-    Если LogonUI.exe работает в той же сессии, где сидит пользователь,
-    значит экран заблокирован. Это важно для ScanOVAL: он запускается
-    в интерактивной сессии, и без входа в систему ничего не выйдет.
+    Подключение идёт по IP, если он есть в списке: на этой сети имена
+    иногда разрешаются в чужие адреса (устаревшие записи DNS/WINS),
+    и тогда проверка попадает не на ту машину.
 
 .PARAMETER ArmListPath
-    Список АРМ: .xlsx (колонка «ПК»), .csv или .txt со списком имён.
+    Список АРМ: .xlsx (колонки «ПК» и «IP»), .csv или .txt.
 
 .PARAMETER Computer
-    Имена компьютеров напрямую, без файла.
+    Имена или адреса напрямую, без файла.
 
 .PARAMETER OutCsv
     Куда сохранить результат. По умолчанию .\sessions.csv рядом со скриптом.
 
 .EXAMPLE
     .\Test-ArmSessions.ps1 -ArmListPath "C:\ScanOVAL-work\АРМы филиала.xlsx"
-
-.EXAMPLE
-    .\Test-ArmSessions.ps1 -Computer CAB203-1A,CAB203-3B
 #>
 [CmdletBinding()]
 param(
     [string]   $ArmListPath,
     [string[]] $Computer,
     [string]   $OutCsv,
-    [int]      $TimeoutMs = 1500
+    [int]      $TimeoutMs = 2000
 )
 
 $ErrorActionPreference = 'Continue'
 
 function Get-TcpPeerAddress {
-    param([string]$Computer, [int]$Port, [int]$TimeoutMs = 1500)
+    param([string]$Computer, [int]$Port, [int]$TimeoutMs = 2000)
 
     $client = New-Object System.Net.Sockets.TcpClient
     try {
@@ -140,7 +138,11 @@ function ConvertFrom-ArmXlsx {
     }
 }
 
-function Get-HostNames {
+function Get-Hosts {
+    <#
+        Возвращает список объектов: имя и IP (если он есть в списке).
+        IP важнее: на этой сети имена иногда разрешаются в чужие адреса.
+    #>
     param([string]$Path)
 
     $ext = [System.IO.Path]::GetExtension($Path).ToLower()
@@ -148,17 +150,19 @@ function Get-HostNames {
     if ($ext -eq '.xlsx') {
         $grid = ConvertFrom-ArmXlsx -Path $Path
 
-        # ищем строку заголовков и колонку с именем ПК
         $headerIdx = -1
         for ($i = 0; $i -lt [Math]::Min($grid.Count, 15); $i++) {
             if (($grid[$i] -join '|') -match '№|п/п|пк|компьютер') { $headerIdx = $i; break }
         }
 
         $colHost = -1
+        $colIp   = -1
         if ($headerIdx -ge 0) {
             $header = $grid[$headerIdx]
             for ($c = 0; $c -lt $header.Count; $c++) {
-                if (([string]$header[$c]).ToLower() -match 'пк|компьютер|имя|host') { $colHost = $c; break }
+                $h = ([string]$header[$c]).ToLower()
+                if ($colHost -lt 0 -and $h -match 'пк|компьютер|имя|host') { $colHost = $c }
+                if ($colIp   -lt 0 -and $h -match '^ip|ip |адрес')          { $colIp   = $c }
             }
         }
         if ($colHost -lt 0) { $colHost = 1 }
@@ -166,41 +170,43 @@ function Get-HostNames {
         $res = @()
         for ($i = $headerIdx + 1; $i -lt $grid.Count; $i++) {
             $row = $grid[$i]
-            if ($colHost -lt $row.Count) {
-                $v = ([string]$row[$colHost]).Trim()
-                if ($v) { $res += $v }
-            }
+            $name = ''
+            $ip = ''
+            if ($colHost -lt $row.Count) { $name = ([string]$row[$colHost]).Trim() }
+            if ($colIp -ge 0 -and $colIp -lt $row.Count) { $ip = ([string]$row[$colIp]).Trim() }
+            if (-not $name) { continue }
+            $res += [pscustomobject]@{ Host = $name; IP = $ip }
         }
         return $res
     }
 
-    # csv и txt: берём первую колонку, пропускаем заголовки
+    # csv и txt
     $res = @()
     foreach ($line in (Get-Content -LiteralPath $Path -Encoding UTF8)) {
         if (-not $line.Trim()) { continue }
-        if ($line -match '№|п/п|ПК;|;ПК') { continue }
+        if ($line -match '№|п/п') { continue }
 
-        $parts = $line -split '[;,\t]'
-        $v = ''
-        if ($parts.Count -ge 2) {
-            # формат «номер;имя;...»
-            if ($parts[0].Trim() -match '^\d+$') { $v = $parts[1].Trim() } else { $v = $parts[0].Trim() }
-        } else {
-            $v = $parts[0].Trim()
+        $parts = @($line -split '[;,\t]' | ForEach-Object { $_.Trim() })
+        $name = ''
+        $ip = ''
+
+        foreach ($p in $parts) {
+            if ($p -match '^\d{1,3}(\.\d{1,3}){3}$') { $ip = $p }
+            elseif ($p -and $p -notmatch '^\d+$' -and -not $name) { $name = $p }
         }
-        if ($v) { $res += $v }
+
+        if ($name -or $ip) {
+            if (-not $name) { $name = $ip }
+            $res += [pscustomobject]@{ Host = $name; IP = $ip }
+        }
     }
     return $res
 }
 
 function Get-Sessions {
-    <#
-        Возвращает список сессий: имя, сессия, id, состояние.
-        Пустой список — никто не вошёл.
-    #>
-    param([string]$Computer)
+    param([string]$Target)
 
-    $raw = & quser.exe "/server:$Computer" 2>&1
+    $raw = & quser.exe "/server:$Target" 2>&1
     $code = $LASTEXITCODE
 
     if ($code -ne 0) {
@@ -210,8 +216,7 @@ function Get-Sessions {
     }
 
     $res = @()
-    $lines = @($raw | ForEach-Object { [string]$_ })
-    foreach ($line in $lines) {
+    foreach ($line in @($raw | ForEach-Object { [string]$_ })) {
         if ($line -match '^\s*USERNAME|^\s*ИМЯ ПОЛЬЗОВАТЕЛЯ') { continue }
         if (-not $line.Trim()) { continue }
 
@@ -225,7 +230,7 @@ function Get-Sessions {
         $sname = ''
 
         if ($parts[1] -match '^\d+$') {
-            $id    = $parts[1]
+            $id = $parts[1]
             if ($parts.Count -ge 3) { $state = $parts[2] }
         } else {
             $sname = $parts[1]
@@ -233,21 +238,16 @@ function Get-Sessions {
             if ($parts.Count -ge 4) { $state = $parts[3] }
         }
 
-        $res += [pscustomobject]@{
-            User    = $user
-            Session = $sname
-            Id      = $id
-            State   = $state
-        }
+        $res += [pscustomobject]@{ User = $user; Session = $sname; Id = $id; State = $state }
     }
     return $res
 }
 
 function Get-LogonUiSessions {
-    param([string]$Computer)
+    param([string]$Target)
 
     try {
-        $p = Get-CimInstance -ClassName Win32_Process -Filter "Name='LogonUI.exe'" -ComputerName $Computer -ErrorAction Stop
+        $p = Get-CimInstance -ClassName Win32_Process -Filter "Name='LogonUI.exe'" -ComputerName $Target -ErrorAction Stop
         return @($p | ForEach-Object { [string]$_.SessionId })
     } catch {
         return @()
@@ -257,15 +257,16 @@ function Get-LogonUiSessions {
 # ---------------------------------------------------------------- основной цикл
 
 $hosts = @()
-if ($Computer) { $hosts = @($Computer) }
-elseif ($ArmListPath) {
+if ($Computer) {
+    $hosts = @($Computer | ForEach-Object { [pscustomobject]@{ Host = $_; IP = '' } })
+} elseif ($ArmListPath) {
     if (-not (Test-Path -LiteralPath $ArmListPath)) { throw "Список не найден: $ArmListPath" }
-    $hosts = @(Get-HostNames -Path $ArmListPath)
+    $hosts = @(Get-Hosts -Path $ArmListPath)
 } else {
     throw 'Укажи -ArmListPath или -Computer'
 }
 
-$hosts = @($hosts | Where-Object { $_ } | Select-Object -Unique)
+$hosts = @($hosts | Where-Object { $_.Host } )
 if ($hosts.Count -eq 0) { throw 'Список машин пуст' }
 
 Write-Host ("Проверяю машин: {0}" -f $hosts.Count) -ForegroundColor Cyan
@@ -274,68 +275,86 @@ Write-Host ''
 $rows = @()
 
 foreach ($h in $hosts) {
-    $ip = Get-TcpPeerAddress -Computer $h -Port 445 -TimeoutMs $TimeoutMs
+    # адрес: сначала из списка, иначе по имени
+    $target = $h.IP
+    if (-not $target) { $target = $h.Host }
+
+    $ip = Get-TcpPeerAddress -Computer $target -Port 445 -TimeoutMs $TimeoutMs
+
+    if (-not $ip -and $h.IP -and $h.Host -ne $h.IP) {
+        # по IP не вышло — пробуем по имени
+        $ip = Get-TcpPeerAddress -Computer $h.Host -Port 445 -TimeoutMs $TimeoutMs
+        if ($ip) { $target = $h.Host }
+    }
 
     if (-not $ip) {
         $rows += [pscustomobject]@{
-            Host = $h; IP = ''; Состояние = 'выключен'
-            Пользователь = ''; Сессия = ''; Заметка = 'порт 445 не отвечает'
+            Host = $h.Host; IP = $h.IP; Адрес = $target; Состояние = 'не отвечает'
+            Пользователь = ''; Сессия = ''; Заметка = 'порт 445 закрыт или машина выключена'
         }
-        Write-Host ("{0,-16} выключен" -f $h) -ForegroundColor DarkGray
+        Write-Host ("{0,-16} не отвечает (порт 445)" -f $h.Host) -ForegroundColor DarkGray
         continue
+    }
+
+    # если имя разрешилось в другой адрес — это важно, предупредим
+    $note = ''
+    if ($h.IP -and $h.IP -ne $ip) {
+        $note = "в списке $($h.IP), подключились к $ip"
+        Write-Host ("{0,-16} ВНИМАНИЕ: имя указывает на {1}, а в списке {2}" -f $h.Host, $ip, $h.IP) -ForegroundColor Magenta
     }
 
     $sessions = @()
     $err = ''
-    try { $sessions = @(Get-Sessions -Computer $h) }
+    try { $sessions = @(Get-Sessions -Target $target) }
     catch { $err = $_.Exception.Message }
 
     if ($err) {
         $rows += [pscustomobject]@{
-            Host = $h; IP = $ip; Состояние = 'нет доступа'
+            Host = $h.Host; IP = $ip; Адрес = $target; Состояние = 'нет доступа'
             Пользователь = ''; Сессия = ''; Заметка = $err
         }
-        Write-Host ("{0,-16} нет доступа к сессиям: {1}" -f $h, $err) -ForegroundColor Yellow
+        Write-Host ("{0,-16} нет доступа к сессиям: {1}" -f $h.Host, $err) -ForegroundColor Yellow
         continue
     }
 
     $active = @($sessions | Where-Object { $_.State -match '(?i)active|актив' })
 
     if ($active.Count -eq 0) {
-        $state = 'нет входа'
-        $note = 'сессий пользователя нет'
+        $n2 = 'сессий пользователя нет'
         if ($sessions.Count -gt 0) {
-            $note = 'есть только: ' + (($sessions | ForEach-Object { "$($_.User)/$($_.State)" }) -join ', ')
+            $n2 = 'есть только: ' + (($sessions | ForEach-Object { "$($_.User)/$($_.State)" }) -join ', ')
         }
+        if ($note) { $n2 = $note + '; ' + $n2 }
+
         $rows += [pscustomobject]@{
-            Host = $h; IP = $ip; Состояние = $state
-            Пользователь = ''; Сессия = ''; Заметка = $note
+            Host = $h.Host; IP = $ip; Адрес = $target; Состояние = 'нет входа'
+            Пользователь = ''; Сессия = ''; Заметка = $n2
         }
-        Write-Host ("{0,-16} {1,-12} {2}" -f $h, $state, $note) -ForegroundColor Red
+        Write-Host ("{0,-16} {1,-12} {2}" -f $h.Host, 'нет входа', $n2) -ForegroundColor Red
         continue
     }
 
-    $logonUi = @(Get-LogonUiSessions -Computer $h)
+    $logonUi = @(Get-LogonUiSessions -Target $target)
     $s = $active[0]
     $locked = ($logonUi -contains [string]$s.Id)
 
     $state = 'работает'
     if ($locked) { $state = 'заблокирован' }
+    if ($note) { if ($note) { $note = $note + '; ' } }
+    if ($locked) { $note = $note + 'экран заблокирован (LogonUI)' }
 
     $rows += [pscustomobject]@{
-        Host = $h; IP = $ip; Состояние = $state
-        Пользователь = $s.User; Сессия = $s.Id
-        Заметка = if ($locked) { 'экран заблокирован (LogonUI)' } else { '' }
+        Host = $h.Host; IP = $ip; Адрес = $target; Состояние = $state
+        Пользователь = $s.User; Сессия = $s.Id; Заметка = $note
     }
 
     $color = 'Green'
     if ($locked) { $color = 'Yellow' }
-    Write-Host ("{0,-16} {1,-12} {2} (сессия {3})" -f $h, $state, $s.User, $s.Id) -ForegroundColor $color
+    Write-Host ("{0,-16} {1,-12} {2} (сессия {3})" -f $h.Host, $state, $s.User, $s.Id) -ForegroundColor $color
 }
 
 Write-Host ''
-$grouped = $rows | Group-Object Состояние | Sort-Object Name
-foreach ($g in $grouped) {
+foreach ($g in ($rows | Group-Object Состояние | Sort-Object Name)) {
     Write-Host ("  {0,-14} {1}" -f $g.Name, $g.Count)
 }
 
@@ -344,7 +363,7 @@ $rows | Export-Csv -LiteralPath $OutCsv -NoTypeInformation -Encoding UTF8 -Delim
 Write-Host ''
 Write-Host ("Подробности: {0}" -f $OutCsv) -ForegroundColor Cyan
 
-$bad = @($rows | Where-Object { $_.Состояние -in @('выключен', 'нет входа') }).Count
+$bad = @($rows | Where-Object { $_.Состояние -in @('не отвечает', 'нет входа') }).Count
 if ($bad -gt 0) {
-    Write-Host ("Не сработает на {0} машинах — там нет входа или машина выключена." -f $bad) -ForegroundColor Yellow
+    Write-Host ("ScanOVAL не сработает на {0} машинах — нет входа или машина недоступна." -f $bad) -ForegroundColor Yellow
 }
