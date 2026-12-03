@@ -132,6 +132,39 @@ public static bool ClickButton(IntPtr hWnd) {
 
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
 [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr lpdwProcessId);
+[DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+[DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+[DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+
+// Вывести окно на передний план вопреки блокировке Windows.
+// SetForegroundWindow сам по себе не срабатывает, если вызывающий процесс
+// не является активным приложением: система это запрещает.
+// Обход — временно присоединиться к потоку активного окна (AttachThreadInput),
+// тогда вызов считается «своим».
+public static bool ForceForeground(IntPtr hWnd) {
+    if (hWnd == IntPtr.Zero) return false;
+
+    ShowWindow(hWnd, 9);   // SW_RESTORE
+
+    IntPtr hFg = GetForegroundWindow();
+    uint tidFg = 0;
+    if (hFg != IntPtr.Zero) { tidFg = GetWindowThreadProcessId(hFg, IntPtr.Zero); }
+    uint tidCur = GetCurrentThreadId();
+
+    bool attached = false;
+    if (tidFg != 0 && tidFg != tidCur) {
+        attached = AttachThreadInput(tidCur, tidFg, true);
+    }
+
+    BringWindowToTop(hWnd);
+    SetForegroundWindow(hWnd);
+
+    if (attached) { AttachThreadInput(tidCur, tidFg, false); }
+
+    return (GetForegroundWindow() == hWnd);
+}
 '@
 }
 
@@ -599,19 +632,30 @@ function Wait-NewWindow {
 function Activate-Window {
     <#
         Выводит окно на передний план. Без этого нажатия на кнопки ScanOVAL
-        иногда проходят вхолостую: приложение не считает себя активным
-        и не открывает дочерние окна. Плюс неактивное окно не отрисовывается
-        и выглядит серым.
+        проходят вхолостую: приложение не считает себя активным и не открывает
+        дочерние окна (в том числе диалог сохранения отчёта).
+        SetForegroundWindow сам по себе блокируется Windows, поэтому идём
+        через AttachThreadInput.
     #>
     param([System.Windows.Automation.AutomationElement]$Window)
 
     try {
         $h = [IntPtr]$Window.Current.NativeWindowHandle
-        if ($h -eq [IntPtr]::Zero) { return }
-        [void][W32Dlg.Helper]::ShowWindow($h, 9)          # SW_RESTORE
-        [void][W32Dlg.Helper]::SetForegroundWindow($h)
-        Start-Sleep -Milliseconds 500
-    } catch { }
+        if ($h -eq [IntPtr]::Zero) { return $false }
+
+        $ok = [W32Dlg.Helper]::ForceForeground($h)
+        Start-Sleep -Milliseconds 600
+
+        if ($ok) {
+            Write-Log '  окно ScanOVAL выведено на передний план'
+        } else {
+            Write-Log '  вывести окно на передний план не удалось' 'WARN'
+        }
+        return $ok
+    } catch {
+        Write-Log ("  ошибка активации окна: {0}" -f $_.Exception.Message) 'WARN'
+        return $false
+    }
 }
 
 function Dismiss-AccessPrompt {
@@ -911,6 +955,13 @@ try {
 
     # окно ScanOVAL должно быть активным: иначе нажатие проходит вхолостую
     Activate-Window -Window $win
+
+    # после активации элемент мог устареть — берём кнопку заново
+    $saveBtn = Find-ControlButton -Root $win -ControlClass 'OpenSaveReportControl' -Index 0 -State Enabled -TimeoutSec 20
+    if (-not $saveBtn) {
+        Write-Tree -Caption 'кнопка отчёта пропала после активации окна' -Root $win
+        throw 'кнопка сохранения отчёта недоступна после активации окна'
+    }
 
     # ловим любое новое окно: не угадываем ни заголовок, ни класс
     $before = @(Get-TopWindowList)
