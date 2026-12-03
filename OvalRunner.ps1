@@ -1010,8 +1010,11 @@ try {
     Write-Tree -Caption 'после завершения проверки' -Root $win
 
     # --- сохранение HTML
+    # Путь в диалоге НЕ подставляем: ввод в поле ненадёжен, а имя ScanOVAL
+    # всё равно генерирует своё. Даём сохранить как есть, затем забираем
+    # свежий файл из папки приложения и переименовываем в нужное имя.
     Write-Log 'Сохранение HTML-отчёта...'
-    $saveStarted = Get-Date
+    $saveStarted = (Get-Date).AddSeconds(-5)
 
     $saveBtn = Find-ControlButton -Root $win -ControlClass 'OpenSaveReportControl' -Index 0 -State Enabled -TimeoutSec 60
     if (-not $saveBtn) {
@@ -1029,7 +1032,6 @@ try {
         throw 'кнопка сохранения отчёта недоступна после активации окна'
     }
 
-    # ловим любое новое окно: не угадываем ни заголовок, ни класс
     $before = @(Get-TopWindowList)
 
     [void](Invoke-Element -Element $saveBtn)
@@ -1049,26 +1051,88 @@ try {
     }
 
     if (-not $dlg) {
-        # запасной вариант: вдруг открылось самостоятельным окном
         $dlg = Wait-NewWindow -Before $before -TimeoutSec 2
     }
 
     if ($dlg) {
-        Write-Log 'Окно сохранения открыто'
-        Write-Tree -Caption 'окно сохранения' -Root $dlg
-        [void](Set-FileDialogPath -DialogRoot $dlg -Path $reportPath)
+        Write-Log 'Окно сохранения открыто — подтверждаю имя по умолчанию'
+
+        $hDlg = [IntPtr]::Zero
+        try { $hDlg = [IntPtr]$dlg.Current.NativeWindowHandle } catch { }
+
+        $clicked = $false
+        if ($hDlg -ne [IntPtr]::Zero) {
+            try { $clicked = [W32Dlg.Helper]::ClickOk($hDlg) } catch { }
+        }
+
+        if ($clicked) {
+            Write-Log '  нажато «Сохранить» (BM_CLICK, IDOK)'
+        } else {
+            $ok = $null
+            try {
+                $cId1 = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, '1')
+                $cBtn = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, 'Button')
+                $ok = $dlg.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($cId1, $cBtn)))
+            } catch { }
+            if ($ok) {
+                [void](Invoke-Element -Element $ok)
+                Write-Log '  нажато «Сохранить» (UI Automation)'
+            } else {
+                Write-Tree -Caption 'в окне сохранения нет кнопки' -Root $dlg
+                throw 'кнопка «Сохранить» в диалоге не найдена'
+            }
+        }
 
         # после сохранения ScanOVAL показывает окно «Отчёт сохранён» с кнопкой OK
         Start-Sleep -Seconds 2
         [void](Close-InfoDialog -Root $win -TimeoutSec 10)
     } else {
-        # окна нет — возможно, приложение сохранило отчёт само, либо открылось
-        # не окно, а выпадающее меню внутри главного окна. Дамп дерева покажет.
-        Write-Log '  окно сохранения не появилось — проверяю папку отчётов приложения' 'WARN'
+        Write-Log '  окно сохранения не появилось' 'WARN'
         Write-TopWindows -Caption 'после нажатия кнопки отчёта'
-        Write-Tree -Caption 'главное окно после нажатия кнопки отчёта' -Root $win
-        Start-Sleep -Seconds 10
     }
+
+    # --- забираем сохранённый файл и переносим под нужным именем
+    Write-Log '  ищу сохранённый файл в папках ScanOVAL...'
+
+    $searchDirs = @(
+        'C:\ProgramData\ScanOVAL\Reports',
+        'C:\ProgramData\ScanOVAL',
+        $script:OutDir
+    )
+
+    $alt = $null
+    $findDeadline = (Get-Date).AddSeconds(60)
+
+    while ((Get-Date) -lt $findDeadline) {
+        $candidates = @()
+        foreach ($d in $searchDirs) {
+            if (-not (Test-Path -LiteralPath $d)) { continue }
+            try {
+                $candidates += @(Get-ChildItem -LiteralPath $d -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.LastWriteTime -ge $saveStarted -and $_.Extension -match '(?i)^\.(html|htm|mht|xml)$' })
+            } catch { }
+        }
+
+        $alt = $candidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($alt) { break }
+        Start-Sleep -Seconds 2
+    }
+
+    if ($alt) {
+        Write-Log ("  найден сохранённый файл: {0}" -f $alt.FullName)
+        if ($alt.Extension -match '(?i)^\.xml$') {
+            Write-Log '  ВНИМАНИЕ: сохранён XML, а не HTML — проверь формат отчёта' 'WARN'
+        }
+        try {
+            Copy-Item -LiteralPath $alt.FullName -Destination $reportPath -Force
+            Write-Log ("  перенесён в {0}" -f $reportPath)
+        } catch {
+            Write-Log ("  не удалось перенести файл: {0}" -f $_.Exception.Message) 'ERR'
+        }
+    } else {
+        Write-Log '  сохранённый файл не найден ни в одной папке' 'ERR'
+    }
+
 
     # --- проверка результата
     if ($dlg) { $okDeadline = (Get-Date).AddMinutes(5) }
