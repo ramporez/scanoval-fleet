@@ -1308,12 +1308,30 @@ function Repair-SmbAccess {
         $done += ('файрвол: ' + $_.Exception.Message)
     }
 
-    # 3) профиль сети: на «Общедоступной» правила файрвола не действуют
+    # 3) профиль сети: на «Общедоступной» правила файрвола не действуют.
+    # Доменную категорию можно ставить только машине в домене и только если
+    # контроллер домена доступен. Иначе — частная. Поэтому: определяем
+    # членство в домене, затем пробуем доменную с откатом на частную.
     try {
-        $cmd = 'powershell -NoProfile -Command "Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq ''Public'' } | Set-NetConnectionProfile -NetworkCategory Private"'
+        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ComputerName $Target -ErrorAction Stop
+        $inDomain = [bool]$cs.PartOfDomain
+        $domainName = ''
+        if ($inDomain -and $cs.Domain) { $domainName = [string]$cs.Domain }
+
+        if ($inDomain) {
+            $cmd = 'powershell -NoProfile -Command "try { Set-NetConnectionProfile -NetworkCategory DomainAuthenticated -ErrorAction Stop } catch { Set-NetConnectionProfile -NetworkCategory Private -ErrorAction SilentlyContinue }"'
+            $done += ("машина в домене {0} — профиль в доменный, при недоступности контроллера в частный" -f $domainName)
+        } else {
+            $cmd = 'powershell -NoProfile -Command "Set-NetConnectionProfile -NetworkCategory Private -ErrorAction SilentlyContinue"'
+            $done += 'машина вне домена — профиль в частный'
+        }
+
         $p = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd } -ComputerName $Target -ErrorAction Stop
-        if ($p.ReturnValue -eq 0) { $done += 'профиль сети переведён в частный (если был общедоступный)' }
-    } catch { }
+        if ($p.ReturnValue -eq 0) { $done += 'команда смены профиля отправлена' }
+        else { $done += ('профиль сети: код ' + $p.ReturnValue) }
+    } catch {
+        $done += ('профиль сети: ' + $_.Exception.Message)
+    }
 
     return ($done -join '; ')
 }
