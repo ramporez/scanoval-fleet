@@ -1226,6 +1226,35 @@ function Get-ArmTarget {
     return ''
 }
 
+function Test-TargetName {
+    <#
+        Проверяет, годится ли адрес для UNC-пути.
+        В списках из Excel встречаются невидимые символы (неразрывный пробел,
+        нулевой ширины), из-за которых \\имя\C$ даёт «Путь имеет недопустимую
+        форму» — сообщение, по которому ничего не понять.
+        Возвращает текст проблемы или пустую строку.
+    #>
+    param([string]$Target)
+
+    if (-not $Target) { return 'пустой адрес' }
+
+    if ($Target -match '^\d{1,3}(\.\d{1,3}){3}$') { return '' }
+
+    if ($Target -match '^[A-Za-z0-9][A-Za-z0-9._-]*$') { return '' }
+
+    $bad = @()
+    foreach ($ch in $Target.ToCharArray()) {
+        $code = [int]$ch
+        if ($code -lt 32 -or $code -gt 126) {
+            $bad += ('U+{0:X4}' -f $code)
+        } elseif ($ch -match '[^A-Za-z0-9._-]') {
+            $bad += ("'" + $ch + "'")
+        }
+    }
+
+    return ('недопустимые символы: ' + ($bad -join ' '))
+}
+
 function Deploy-Fleet {
     Write-Step 'Раскатка и проверка доступности'
 
@@ -1234,12 +1263,23 @@ function Deploy-Fleet {
 
     foreach ($a in $script:Arms) {
         $c = $a.Host
-        Write-Log ("--- {0} ({1}) ---" -f $c, (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $a))
+        $addrShown = $c
+        if ($a.PSObject.Properties['IpList'] -and $a.IpList) { $addrShown = $a.IpList }
+        Write-Log ("--- {0} [{1}] ({2}) ---" -f $c, $addrShown, (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $a))
 
         # если в списке есть IP — подключаемся по нему: имена в этой сети
         # иногда разрешаются в чужие адреса
         $target = $c
         if ($a.PSObject.Properties['IpList'] -and $a.IpList) { $target = $a.IpList }
+
+        # проверяем адрес до обращения к нему: иначе ошибка будет нечитаемой
+        $badName = Test-TargetName -Target $target
+        if ($badName) {
+            $a.Online = $false
+            $a.DeployStatus = 'BADNAME'
+            Write-Log ("{0}: адрес «{1}» не годится для сети — {2}. Пропускаю." -f $c, $target, $badName) 'ERR'
+            continue
+        }
 
         $peer = Get-TcpPeerAddress -Computer $target -Port 445
 
