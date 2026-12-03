@@ -70,6 +70,7 @@ param(
     [System.Management.Automation.PSCredential] $Credential,
     [int]           $ScanTimeoutMin     = 30,
     [int]           $ScanAttempts       = 3,
+    [switch]        $AgentAsSystem,
     [int]           $MaxParallel        = 1,
     [string]        $NamePattern        = 'ARM[-_ ]?{0}',
     [switch]        $UseAD,
@@ -100,6 +101,7 @@ $script:Cfg = @{
     Credential      = $Credential
     TimeoutMin      = $ScanTimeoutMin
     ScanAttempts    = $ScanAttempts
+    AgentAsSystem   = [bool]$AgentAsSystem
     MaxParallel     = $MaxParallel
     NamePattern     = $NamePattern
     UseAD           = [bool]$UseAD
@@ -838,6 +840,7 @@ function Invoke-PsExec {
         [string]$Computer,
         [string]$Arguments,
         [switch]$Interactive,
+        [switch]$AsSystem,
         [switch]$Wait,
         [int]$TimeoutSec = 300
     )
@@ -847,6 +850,7 @@ function Invoke-PsExec {
 
     $psArgs = @("\\$Computer", '-accepteula', '-nobanner')
     if ($Interactive) { $psArgs += '-i' }
+    if ($AsSystem)    { $psArgs += '-s' }
     if (-not $Wait) { $psArgs += '-d' }
     $psArgs += $Arguments
 
@@ -1027,9 +1031,13 @@ function Start-RemoteScan {
 
     switch ($script:Cfg.Transport) {
         'PsExec' {
-            # -i -s: интерактивная сессия, права SYSTEM — GUI виден, пароль не нужен
-            $null = Invoke-PsExec -Computer $Computer -Arguments $psCmd -Interactive -Wait:$false
-            Write-Log ("{0}: сканирование запущено (PsExec -i -s)" -f $Computer) 'OK'
+            # -i: запуск в сессии пользователя, иначе окно ScanOVAL некуда вывести.
+            # -s добавляется только с -AgentAsSystem; по умолчанию процесс идёт
+            # под той учётной записью, из-под которой запущен сам скрипт.
+            $null = Invoke-PsExec -Computer $Computer -Arguments $psCmd -Interactive -AsSystem:$script:Cfg.AgentAsSystem -Wait:$false
+            $how = 'PsExec -i'
+            if ($script:Cfg.AgentAsSystem) { $how = 'PsExec -i -s' }
+            Write-Log ("{0}: сканирование запущено ({1})" -f $Computer, $how) 'OK'
         }
         'WinRM' {
             $user = Get-LoggedOnUser -Computer $Computer

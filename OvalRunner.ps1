@@ -218,25 +218,30 @@ function Invoke-Element {
         часть поддерживает InvokePattern, часть — нет. Пробуем по очереди,
         последний вариант — клик мышью по координатам.
     #>
-    param([System.Windows.Automation.AutomationElement]$Element)
+    param(
+        [System.Windows.Automation.AutomationElement]$Element,
+        [switch]$ForceMouse
+    )
 
     if (-not $Element) { return $false }
 
-    # 1) InvokePattern
-    try {
-        $p = $Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-        $p.Invoke()
-        Write-Log '    нажато (InvokePattern)'
-        return $true
-    } catch { }
+    if (-not $ForceMouse) {
+        # 1) InvokePattern
+        try {
+            $p = $Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+            $p.Invoke()
+            Write-Log '    нажато (InvokePattern)'
+            return $true
+        } catch { }
 
-    # 2) SelectionItemPattern
-    try {
-        $p = $Element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
-        $p.Select()
-        Write-Log '    нажато (SelectionItemPattern)'
-        return $true
-    } catch { }
+        # 2) SelectionItemPattern
+        try {
+            $p = $Element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+            $p.Select()
+            Write-Log '    нажато (SelectionItemPattern)'
+            return $true
+        } catch { }
+    }
 
     # 3) клик мышью по центру кнопки
     try {
@@ -668,7 +673,17 @@ try {
         Start-Sleep -Seconds 2
         Dismiss-AccessPrompt
 
-        $dlg = Get-FileDialog -TimeoutSec 20
+        # InvokePattern на этой кнопке может отработать вхолостую: ошибки нет,
+        # а диалог не появляется. Тогда жмём мышью по её координатам.
+        $dlg = Get-FileDialog -TimeoutSec 8
+        if (-not $dlg) {
+            Write-Log '  диалог не появился после InvokePattern — пробую клик мышью' 'WARN'
+            [void](Invoke-Element -Element $loadBtn -ForceMouse)
+            Start-Sleep -Seconds 2
+            Dismiss-AccessPrompt
+            $dlg = Get-FileDialog -TimeoutSec 15
+        }
+
         if (-not $dlg) {
             Write-TopWindows -Caption 'после нажатия кнопки выбора XML'
             throw 'диалог выбора файла не открылся'
