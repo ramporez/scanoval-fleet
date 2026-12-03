@@ -985,10 +985,11 @@ try {
         Write-Tree -Caption 'окно сохранения' -Root $dlg
         [void](Set-FileDialogPath -DialogRoot $dlg -Path $reportPath)
     } else {
-        # окна нет — возможно, приложение сохранило отчёт само.
-        # Не падаем: ниже проверка результата поищет свежий HTML в его папке.
+        # окна нет — возможно, приложение сохранило отчёт само, либо открылось
+        # не окно, а выпадающее меню внутри главного окна. Дамп дерева покажет.
         Write-Log '  окно сохранения не появилось — проверяю папку отчётов приложения' 'WARN'
         Write-TopWindows -Caption 'после нажатия кнопки отчёта'
+        Write-Tree -Caption 'главное окно после нажатия кнопки отчёта' -Root $win
         Start-Sleep -Seconds 10
     }
 
@@ -1008,13 +1009,13 @@ try {
     }
 
     if (-not (Test-Path -LiteralPath $reportPath)) {
-        # программа могла сохранить под своим именем и в свою папку —
-        # ищем свежий HTML там, куда она сохраняет по умолчанию
+        # программа могла сохранить под своим именем и в свою папку.
+        # Ищем любой свежий файл: расширение заранее неизвестно.
         $candidates = @()
-        foreach ($dir in @($script:OutDir, 'C:\ProgramData\ScanOVAL\Reports')) {
+        foreach ($dir in @($script:OutDir, 'C:\ProgramData\ScanOVAL\Reports', 'C:\ProgramData\ScanOVAL')) {
             if (Test-Path -LiteralPath $dir) {
                 $candidates += @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Extension -match '(?i)^\.(html|htm)$' -and $_.LastWriteTime -ge $saveStarted })
+                    Where-Object { $_.LastWriteTime -ge $saveStarted -and $_.Extension -match '(?i)^\.(html|htm|xml|mht)$' })
             }
         }
 
