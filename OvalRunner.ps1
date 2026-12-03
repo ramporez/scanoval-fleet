@@ -692,12 +692,34 @@ try {
         Write-Tree -Caption 'диалог выбора файла' -Root $dlg
         [void](Set-FileDialogPath -DialogRoot $dlg -Path $def)
 
+        # диалог должен закрыться. Если он на месте — файл не выбран,
+        # и дальше ждать разбора списка бессмысленно.
+        Start-Sleep -Seconds 2
+        $still = Get-FileDialog -TimeoutSec 2
+        if ($still) {
+            Write-Log '  диалог не закрылся — файл не выбран' 'ERR'
+            Write-Tree -Caption 'диалог после ввода пути' -Root $still
+            throw 'диалог выбора файла не закрылся после ввода пути'
+        }
+        Write-Log '  файл выбран, диалог закрыт'
+
         # список разобран, когда становится активной кнопка запуска
         Write-Log '  ожидаю разбора списка...'
-        $startBtn = Find-ControlButton -Root $win -ControlClass 'StartStopControl' -Index 0 -State Enabled -TimeoutSec 600
+        $listDeadline = (Get-Date).AddMinutes(3)
+        $startBtn = $null
+        $tick = 0
+
+        while ((Get-Date) -lt $listDeadline) {
+            $startBtn = Find-ControlButton -Root $win -ControlClass 'StartStopControl' -Index 0 -State Enabled -TimeoutSec 5
+            if ($startBtn) { break }
+
+            $tick++
+            Write-Log ('    ...ещё разбирается, прошло {0} с' -f ($tick * 5))
+        }
+
         if (-not $startBtn) {
             Write-Tree -Caption 'кнопка запуска не активировалась' -Root $win
-            throw 'после загрузки списка кнопка запуска не активировалась'
+            throw 'список уязвимостей не разобрался за 3 минуты'
         }
         Write-Log '  список разобран'
     }

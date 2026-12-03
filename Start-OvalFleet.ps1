@@ -1065,6 +1065,8 @@ function Wait-RemoteScan {
     $reportName = (Get-SafeFileName (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $Arm)) + '.html'
     $outDir     = Join-Path $script:Cfg.RemoteWorkDir 'out'
     $deadline   = (Get-Date).AddMinutes($TimeoutMin)
+    $started    = Get-Date
+    $tick       = 0
     $done       = $false
 
     while ((Get-Date) -lt $deadline) {
@@ -1086,6 +1088,16 @@ function Wait-RemoteScan {
         if ($state.Status -match 'FAILED') {
             return [pscustomobject]@{ Ok = $false; Reason = ('агент сообщил об ошибке: ' + $state.Status.Trim()) }
         }
+
+        # чтобы не казалось, что скрипт завис: раз в минуту напоминаем о себе
+        $tick++
+        if ($tick % 6 -eq 0) {
+            $waited = [int]((Get-Date) - $started).TotalMinutes
+            $st = 'работает'
+            if ($state.Status) { $st = $state.Status.Trim() }
+            Write-Log ("{0}: ждём отчёт, прошло {1} мин из {2} (статус агента: {3})" -f $Computer, $waited, $TimeoutMin, $st)
+        }
+
         Start-Sleep -Seconds 10
     }
     return [pscustomobject]@{ Ok = $false; Reason = ("отчёт не появился за $TimeoutMin мин") }
