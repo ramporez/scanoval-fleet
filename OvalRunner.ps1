@@ -113,6 +113,22 @@ public static bool ClickOk(IntPtr hDlg) {
     SendMessage(hOk, 0x00F5, IntPtr.Zero, IntPtr.Zero);   // BM_CLICK
     return true;
 }
+
+// Записать текст в произвольное поле по его дескриптору.
+// Диалог сохранения устроен иначе, чем диалог открытия: поле имеет id=1001
+// внутри FileNameControlHost, поэтому GetDlgItem(hDlg, 1148) там не работает.
+public static bool SetText(IntPtr hWnd, string text) {
+    if (hWnd == IntPtr.Zero) return false;
+    SendMessage(hWnd, 0x000C, IntPtr.Zero, text);   // WM_SETTEXT
+    return true;
+}
+
+// Нажать произвольную кнопку по её дескриптору
+public static bool ClickButton(IntPtr hWnd) {
+    if (hWnd == IntPtr.Zero) return false;
+    SendMessage(hWnd, 0x00F5, IntPtr.Zero, IntPtr.Zero);   // BM_CLICK
+    return true;
+}
 '@
 }
 
@@ -365,11 +381,11 @@ function Close-ModalDialogs {
 function Set-FileDialogPath {
     <#
         Вводит путь в диалог выбора файла и подтверждает выбор.
-        Основной способ — сообщения Windows: WM_SETTEXT в поле «Имя файла»
-        и BM_CLICK в кнопку «Открыть».
-        UI Automation на этом диалоге ненадёжен: у поля и у кнопки
-        ControlType = Pane, и паттерны на них не срабатывают. Поэтому UIA
-        оставлен только как запасной путь.
+        Диалоги открытия и сохранения устроены по-разному:
+          открытие:  ComboBoxEx32 -> ComboBox -> Edit, id=1148
+          сохранение: FileNameControlHost -> Edit,        id=1001
+        Поэтому поле ищется по трём вариантам, а путь пишется прямо
+        в дескриптор поля сообщением WM_SETTEXT. UI Automation — запасной путь.
     #>
     param(
         [System.Windows.Automation.AutomationElement]$DialogRoot,
@@ -379,108 +395,93 @@ function Set-FileDialogPath {
     $hDlg = [IntPtr]::Zero
     try { $hDlg = [IntPtr]$DialogRoot.Current.NativeWindowHandle } catch { }
 
-    # --- основной путь: сообщения Windows, мимо UI Automation
-    if ($hDlg -ne [IntPtr]::Zero) {
-        $set = $false
-        try { $set = [W32Dlg.Helper]::SetFileName($hDlg, $Path) } catch { }
+    # --- 1. найти поле ввода
+    $editEl = $null
+    $how = ''
 
-        if ($set) {
-            Write-Log ("  путь введён (WM_SETTEXT): {0}" -f $Path)
-            Start-Sleep -Milliseconds 500
-
-            $clicked = $false
-            try { $clicked = [W32Dlg.Helper]::ClickOk($hDlg) } catch { }
-
-            if ($clicked) {
-                Write-Log '  нажато «Открыть» (BM_CLICK)'
-                Start-Sleep -Milliseconds 800
-                return $true
+    foreach ($probe in @('1148', '1001', '')) {
+        try {
+            $cCls = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, 'Edit')
+            if ($probe) {
+                $cId  = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, $probe)
+                $cond = New-Object System.Windows.Automation.AndCondition($cId, $cCls)
+            } else {
+                $cond = $cCls
             }
-            Write-Log '  кнопка «Открыть» не нажалась сообщением' 'WARN'
-        } else {
-            Write-Log '  не удалось записать путь в поле (WM_SETTEXT)' 'WARN'
-        }
-    } else {
-        Write-Log '  у диалога нет дескриптора окна' 'WARN'
-    }
 
-    # --- запасной путь: UI Automation
-    Write-Log '  пробую через UI Automation' 'WARN'
-
-    $target = $null
-    $kind = ''
-
-    $cId  = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, '1148')
-    $cCls = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, 'Edit')
-
-    try {
-        $target = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($cId, $cCls)))
-        if ($target) { $kind = 'Edit 1148' }
-    } catch { }
-
-    # своё окно приложения: поле ищем по классу Edit, затем по типу Edit
-    if (-not $target) {
-        try {
-            $nodes = Get-Tree -Root $DialogRoot -MaxDepth 10
-            $n = $nodes | Where-Object { $_.Class -eq 'Edit' -and $_.Name -notmatch '(?i)поле поиска|search' } | Select-Object -First 1
-            if ($n) { $target = $n.Element; $kind = 'Edit по классу' }
+            $el = $DialogRoot.FindFirst($TS::Descendants, $cond)
+            if ($el) {
+                $editEl = $el
+                if ($probe) { $how = "id=$probe" } else { $how = 'любое поле Edit' }
+                break
+            }
         } catch { }
     }
 
-    if (-not $target) {
-        try {
-            $cT = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Edit)
-            $target = $DialogRoot.FindFirst($TS::Descendants, $cT)
-            if ($target) { $kind = 'Edit по типу' }
-        } catch { }
-    }
-
-    if (-not $target) {
+    if (-not $editEl) {
         Write-Log '  поле имени файла не найдено' 'ERR'
         Write-Tree -Caption 'диалог без поля имени файла' -Root $DialogRoot
         return $false
     }
 
-    $done = $false
+    # --- 2. записать путь
+    $set = $false
+
     try {
-        $vp = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-        $vp.SetValue($Path)
-        Write-Log ("  путь введён ({0}): {1}" -f $kind, $Path)
-        $done = $true
+        $h = [IntPtr]$editEl.Current.NativeWindowHandle
+        if ($h -ne [IntPtr]::Zero) { $set = [W32Dlg.Helper]::SetText($h, $Path) }
     } catch { }
 
-    if (-not $done) {
-        Write-Log '  не удалось ввести путь: нет ValuePattern' 'ERR'
-        Write-Tree -Caption 'диалог, поле не принимает значение' -Root $DialogRoot
-        return $false
-    }
-
-    Start-Sleep -Milliseconds 400
-
-    $ok = $null
-    try {
-        $cId1 = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, '1')
-        $cBtn = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, 'Button')
-        $ok = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($cId1, $cBtn)))
-    } catch { }
-
-    # своё окно приложения: ищем кнопку по подписи
-    if (-not $ok) {
+    if (-not $set) {
         try {
-            $nodes = Get-Tree -Root $DialogRoot -MaxDepth 10
-            $n = $nodes | Where-Object { $_.Type -eq 'Button' -and $_.Name -match '(?i)^(сохран|открыт|экспорт|ok|готово)' } | Select-Object -First 1
-            if ($n) { $ok = $n.Element }
+            $vp = $editEl.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+            $vp.SetValue($Path)
+            $set = $true
         } catch { }
     }
 
-    if (-not $ok) {
-        Write-Log '  кнопка подтверждения не найдена' 'ERR'
-        Write-Tree -Caption 'диалог без кнопки подтверждения' -Root $DialogRoot
+    if (-not $set) {
+        Write-Log '  не удалось записать путь в поле' 'ERR'
+        Write-Tree -Caption 'поле не принимает значение' -Root $DialogRoot
         return $false
     }
+    Write-Log ("  путь введён ({0}): {1}" -f $how, $Path)
 
-    [void](Invoke-Element -Element $ok)
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds 600
+
+    # --- 3. нажать кнопку подтверждения
+    $clicked = $false
+
+    if ($hDlg -ne [IntPtr]::Zero) {
+        try { $clicked = [W32Dlg.Helper]::ClickOk($hDlg) } catch { }
+        if ($clicked) { Write-Log '  нажато подтверждение (BM_CLICK, IDOK)' }
+    }
+
+    if (-not $clicked) {
+        $ok = $null
+        try {
+            $cId1 = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, '1')
+            $cBtn = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, 'Button')
+            $ok = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($cId1, $cBtn)))
+        } catch { }
+
+        if (-not $ok) {
+            try {
+                $nodes = Get-Tree -Root $DialogRoot -MaxDepth 10
+                $n = $nodes | Where-Object { $_.Type -eq 'Button' -and $_.Name -match '(?i)^(сохран|открыт|экспорт)' } | Select-Object -First 1
+                if ($n) { $ok = $n.Element }
+            } catch { }
+        }
+
+        if (-not $ok) {
+            Write-Log '  кнопка подтверждения не найдена' 'ERR'
+            Write-Tree -Caption 'диалог без кнопки подтверждения' -Root $DialogRoot
+            return $false
+        }
+        [void](Invoke-Element -Element $ok)
+    }
+
+    Start-Sleep -Milliseconds 700
     return $true
 }
 
@@ -879,6 +880,7 @@ try {
 
     # --- сохранение HTML
     Write-Log 'Сохранение HTML-отчёта...'
+    $saveStarted = Get-Date
     $saveBtn = Find-ControlButton -Root $win -ControlClass 'OpenSaveReportControl' -Index 0 -State Enabled -TimeoutSec 60
     if (-not $saveBtn) {
         Write-Tree -Caption 'нет кнопки отчёта' -Root $win
@@ -926,12 +928,20 @@ try {
     }
 
     if (-not (Test-Path -LiteralPath $reportPath)) {
-        # иногда программа дописывает расширение сама
-        $alt = Get-ChildItem -LiteralPath $script:OutDir -Filter '*.html' -File -ErrorAction SilentlyContinue |
-               Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        # программа могла сохранить под своим именем и в свою папку —
+        # ищем свежий HTML там, куда она сохраняет по умолчанию
+        $candidates = @()
+        foreach ($dir in @($script:OutDir, 'C:\ProgramData\ScanOVAL\Reports')) {
+            if (Test-Path -LiteralPath $dir) {
+                $candidates += @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Extension -match '(?i)^\.(html|htm)$' -and $_.LastWriteTime -ge $saveStarted })
+            }
+        }
+
+        $alt = $candidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         if ($alt) {
-            Write-Log ("Найден отчёт с другим именем: {0} — переименовываю" -f $alt.Name) 'WARN'
-            Move-Item -LiteralPath $alt.FullName -Destination $reportPath -Force
+            Write-Log ("Найден отчёт с другим именем: {0} — переношу" -f $alt.FullName) 'WARN'
+            Copy-Item -LiteralPath $alt.FullName -Destination $reportPath -Force
             Set-Status 'OK'
         } else {
             Write-Log 'HTML-отчёт не создан' 'ERR'
