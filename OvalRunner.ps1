@@ -129,6 +129,9 @@ public static bool ClickButton(IntPtr hWnd) {
     SendMessage(hWnd, 0x00F5, IntPtr.Zero, IntPtr.Zero);   // BM_CLICK
     return true;
 }
+
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 '@
 }
 
@@ -593,6 +596,24 @@ function Wait-NewWindow {
     return $null
 }
 
+function Activate-Window {
+    <#
+        Выводит окно на передний план. Без этого нажатия на кнопки ScanOVAL
+        иногда проходят вхолостую: приложение не считает себя активным
+        и не открывает дочерние окна. Плюс неактивное окно не отрисовывается
+        и выглядит серым.
+    #>
+    param([System.Windows.Automation.AutomationElement]$Window)
+
+    try {
+        $h = [IntPtr]$Window.Current.NativeWindowHandle
+        if ($h -eq [IntPtr]::Zero) { return }
+        [void][W32Dlg.Helper]::ShowWindow($h, 9)          # SW_RESTORE
+        [void][W32Dlg.Helper]::SetForegroundWindow($h)
+        Start-Sleep -Milliseconds 500
+    } catch { }
+}
+
 function Dismiss-AccessPrompt {
     <#
         Windows иногда показывает «Доступ к папке запрещён» с кнопкой
@@ -881,11 +902,15 @@ try {
     # --- сохранение HTML
     Write-Log 'Сохранение HTML-отчёта...'
     $saveStarted = Get-Date
+
     $saveBtn = Find-ControlButton -Root $win -ControlClass 'OpenSaveReportControl' -Index 0 -State Enabled -TimeoutSec 60
     if (-not $saveBtn) {
         Write-Tree -Caption 'нет кнопки отчёта' -Root $win
         throw 'кнопка сохранения отчёта недоступна'
     }
+
+    # окно ScanOVAL должно быть активным: иначе нажатие проходит вхолостую
+    Activate-Window -Window $win
 
     # ловим любое новое окно: не угадываем ни заголовок, ни класс
     $before = @(Get-TopWindowList)
@@ -897,24 +922,28 @@ try {
     $dlg = Wait-NewWindow -Before $before -TimeoutSec 10
     if (-not $dlg) {
         Write-Log '  окно не появилось после InvokePattern — пробую клик мышью' 'WARN'
+        Activate-Window -Window $win
         [void](Invoke-Element -Element $saveBtn -ForceMouse)
         Start-Sleep -Seconds 2
         Dismiss-AccessPrompt
         $dlg = Wait-NewWindow -Before $before -TimeoutSec 15
     }
 
-    if (-not $dlg) {
-        Write-Tree -Caption 'после нажатия кнопки отчёта' -Root $win
+    if ($dlg) {
+        Write-Log 'Окно сохранения открыто'
+        Write-Tree -Caption 'окно сохранения' -Root $dlg
+        [void](Set-FileDialogPath -DialogRoot $dlg -Path $reportPath)
+    } else {
+        # окна нет — возможно, приложение сохранило отчёт само.
+        # Не падаем: ниже проверка результата поищет свежий HTML в его папке.
+        Write-Log '  окно сохранения не появилось — проверяю папку отчётов приложения' 'WARN'
         Write-TopWindows -Caption 'после нажатия кнопки отчёта'
-        throw 'окно сохранения отчёта не открылось'
+        Start-Sleep -Seconds 10
     }
 
-    Write-Log 'Окно сохранения открыто'
-    Write-Tree -Caption 'окно сохранения' -Root $dlg
-    [void](Set-FileDialogPath -DialogRoot $dlg -Path $reportPath)
-
     # --- проверка результата
-    $okDeadline = (Get-Date).AddMinutes(5)
+    if ($dlg) { $okDeadline = (Get-Date).AddMinutes(5) }
+    else      { $okDeadline = (Get-Date).AddSeconds(20) }
     while ((Get-Date) -lt $okDeadline) {
         if (Test-Path -LiteralPath $reportPath) {
             $size = (Get-Item -LiteralPath $reportPath).Length
