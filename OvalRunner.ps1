@@ -508,7 +508,7 @@ function Get-FileDialog {
             foreach ($w in $all) {
                 try {
                     $nm = $w.Current.Name
-                    if ($nm -match '(?i)^(открыт|выбор файла|open|выберите файл)') { return $w }
+                    if ($nm -match '(?i)^(открыт|сохран|выбор файла|open|save|выберите файл)') { return $w }
                 } catch { }
             }
         } catch { }
