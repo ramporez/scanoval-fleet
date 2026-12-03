@@ -324,9 +324,15 @@ function Close-ModalDialogs {
 function Set-FileDialogPath {
     <#
         Вводит путь в диалог выбора файла.
-        В стандартном диалоге Windows поле «Имя файла» — это ComboBox
-        с AutomationId 1148, а внутри него Edit. Искать сразу Edit с этим
-        идентификатором бесполезно: он принадлежит ComboBox.
+        В диалоге Windows и поле «Имя файла», и кнопка «Открыть» имеют
+        ControlType = Pane, а не Edit и не Button. Поэтому искать надо
+        по ClassName и AutomationId:
+            [Pane] id=1148 cls=ComboBoxEx32
+              [Pane] id=1148 cls=ComboBox
+                [Pane] id=1148 cls=Edit      <- поле ввода
+            [Pane] "Открыть" id=1 cls=Button <- кнопка
+        Поиск по ControlType приводил к тому, что путь попадал в поле поиска,
+        а диалог уходил в режим поиска вместо выбора файла.
     #>
     param(
         [System.Windows.Automation.AutomationElement]$DialogRoot,
@@ -336,41 +342,33 @@ function Set-FileDialogPath {
     $target = $null
     $kind = ''
 
-    $cId   = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, '1148')
-    $cCombo = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::ComboBox)
-    $cEdit  = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Edit)
+    $cId  = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, '1148')
+    $cCls = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, 'Edit')
 
-    # 1) ComboBox 1148 — поле имени файла в стандартном диалоге
+    # 1) поле ввода: AutomationId 1148 + ClassName Edit
     try {
-        $combo = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($cId, $cCombo)))
-        if ($combo) { $target = $combo; $kind = 'ComboBox 1148' }
+        $target = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($cId, $cCls)))
+        if ($target) { $kind = 'Edit 1148' }
     } catch { }
 
-    # 2) Edit с тем же идентификатором
+    # 2) любое поле с ClassName Edit и AutomationId 1148 (перебором)
     if (-not $target) {
         try {
-            $ed = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($cId, $cEdit)))
-            if ($ed) { $target = $ed; $kind = 'Edit 1148' }
+            $all = $DialogRoot.FindAll($TS::Descendants, $cCls)
+            foreach ($e in $all) {
+                try {
+                    if ($e.Current.AutomationId -eq '1148') { $target = $e; $kind = 'Edit 1148 (перебор)'; break }
+                } catch { }
+            }
         } catch { }
     }
 
-    # 3) по подписи «Имя файла»
+    # 3) последнее средство: первое поле ввода, кроме поля поиска
     if (-not $target) {
         try {
-            $nodes = Get-Tree -Root $DialogRoot -MaxDepth 8
-            $n = $nodes | Where-Object {
-                ($_.Type -eq 'Edit' -or $_.Type -eq 'ComboBox') -and $_.Name -match '(?i)имя файла|file name'
-            } | Select-Object -First 1
-            if ($n) { $target = $n.Element; $kind = 'по подписи' }
-        } catch { }
-    }
-
-    # 4) последнее поле ввода
-    if (-not $target) {
-        try {
-            $nodes = Get-Tree -Root $DialogRoot -MaxDepth 8
-            $n = $nodes | Where-Object { $_.Type -eq 'Edit' } | Select-Object -Last 1
-            if ($n) { $target = $n.Element; $kind = 'последний Edit' }
+            $nodes = Get-Tree -Root $DialogRoot -MaxDepth 10
+            $n = $nodes | Where-Object { $_.Class -eq 'Edit' -and $_.Name -notmatch '(?i)поле поиска|search' } | Select-Object -First 1
+            if ($n) { $target = $n.Element; $kind = 'первое поле ввода' }
         } catch { }
     }
 
@@ -393,7 +391,7 @@ function Set-FileDialogPath {
     # 2) ValuePattern на вложенном Edit — если попали в ComboBox
     if (-not $done) {
         try {
-            $inner = $target.FindFirst($TS::Descendants, $cEdit)
+            $inner = $target.FindFirst($TS::Descendants, $cCls)
             if ($inner) {
                 $vp = $inner.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
                 $vp.SetValue($Path)
@@ -411,19 +409,18 @@ function Set-FileDialogPath {
 
     Start-Sleep -Milliseconds 400
 
-    # кнопка подтверждения: сначала стандартный IDOK (AutomationId 1), затем по названию
+    # кнопка подтверждения: AutomationId 1 (стандартный IDOK) + ClassName Button
     $ok = $null
     try {
         $cId1  = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, '1')
-        $cBtn  = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Button)
+        $cBtn  = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, 'Button')
         $ok = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($cId1, $cBtn)))
     } catch { }
 
     if (-not $ok) {
         try {
-            $bName = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, 'Открыть')
-            $cBtn  = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Button)
-            $ok = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($bName, $cBtn)))
+            $cName = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, 'Открыть')
+            $ok = $DialogRoot.FindFirst($TS::Descendants, $cName)
         } catch { }
     }
 
