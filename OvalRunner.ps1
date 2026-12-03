@@ -653,6 +653,48 @@ function Wait-ChildDialog {
     return $null
 }
 
+function Close-InfoDialog {
+    <#
+        Закрывает служебное окно ScanOVAL с единственной кнопкой подтверждения
+        (например «Отчёт сохранён»). Без этого приложение остаётся модальным
+        и дальнейшие действия не проходят.
+        Кнопку ищем ТОЛЬКО по подписи OK/ОК: у диалога сохранения тоже есть
+        кнопка с идентификатором 1, и по нему можно нажать «Сохранить» повторно.
+    #>
+    param(
+        [System.Windows.Automation.AutomationElement]$Root,
+        [int]$TimeoutSec = 8
+    )
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        $dlg = $null
+        try {
+            $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, '#32770')
+            $dlg = $Root.FindFirst($TS::Descendants, $cond)
+        } catch { }
+
+        if ($dlg) {
+            $ok = $null
+            try {
+                $nodes = Get-Tree -Root $dlg -MaxDepth 5
+                $n = $nodes | Where-Object { $_.Type -eq 'Button' -and $_.Name -match '(?i)^\s*(ok|ок)\s*$' } | Select-Object -First 1
+                if ($n) { $ok = $n.Element }
+            } catch { }
+
+            if ($ok) {
+                [void](Invoke-Element -Element $ok)
+                Write-Log '  служебное окно ScanOVAL закрыто'
+                Start-Sleep -Milliseconds 800
+                return $true
+            }
+            return $false
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
 function Activate-Window {
     <#
         Выводит окно на передний план. Без этого нажатия на кнопки ScanOVAL
@@ -1015,6 +1057,10 @@ try {
         Write-Log 'Окно сохранения открыто'
         Write-Tree -Caption 'окно сохранения' -Root $dlg
         [void](Set-FileDialogPath -DialogRoot $dlg -Path $reportPath)
+
+        # после сохранения ScanOVAL показывает окно «Отчёт сохранён» с кнопкой OK
+        Start-Sleep -Seconds 2
+        [void](Close-InfoDialog -Root $win -TimeoutSec 10)
     } else {
         # окна нет — возможно, приложение сохранило отчёт само, либо открылось
         # не окно, а выпадающее меню внутри главного окна. Дамп дерева покажет.
