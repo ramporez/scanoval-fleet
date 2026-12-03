@@ -629,6 +629,30 @@ function Wait-NewWindow {
     return $null
 }
 
+function Wait-ChildDialog {
+    <#
+        Ждёт диалог #32770 среди потомков указанного окна.
+        ScanOVAL открывает диалог сохранения как ДОЧЕРНЕЕ окно главного,
+        а не как самостоятельное окно рабочего стола. Поэтому поиск только
+        по верхнему уровню его не находит — на этом и застряли.
+    #>
+    param(
+        [System.Windows.Automation.AutomationElement]$Root,
+        [int]$TimeoutSec = 30
+    )
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, '#32770')
+            $dlg = $Root.FindFirst($TS::Descendants, $cond)
+            if ($dlg) { return $dlg }
+        } catch { }
+        Start-Sleep -Milliseconds 700
+    }
+    return $null
+}
+
 function Activate-Window {
     <#
         Выводит окно на передний план. Без этого нажатия на кнопки ScanOVAL
@@ -970,14 +994,21 @@ try {
     Start-Sleep -Seconds 2
     Dismiss-AccessPrompt
 
-    $dlg = Wait-NewWindow -Before $before -TimeoutSec 10
+    # диалог сохранения открывается как дочернее окно главного,
+    # поэтому ищем его среди потомков, а не на рабочем столе
+    $dlg = Wait-ChildDialog -Root $win -TimeoutSec 10
     if (-not $dlg) {
         Write-Log '  окно не появилось после InvokePattern — пробую клик мышью' 'WARN'
         Activate-Window -Window $win
         [void](Invoke-Element -Element $saveBtn -ForceMouse)
         Start-Sleep -Seconds 2
         Dismiss-AccessPrompt
-        $dlg = Wait-NewWindow -Before $before -TimeoutSec 15
+        $dlg = Wait-ChildDialog -Root $win -TimeoutSec 15
+    }
+
+    if (-not $dlg) {
+        # запасной вариант: вдруг открылось самостоятельным окном
+        $dlg = Wait-NewWindow -Before $before -TimeoutSec 2
     }
 
     if ($dlg) {
