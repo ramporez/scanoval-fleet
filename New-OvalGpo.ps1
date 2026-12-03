@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+﻿#Requires -Version 4.0
 <#
 .SYNOPSIS
     Готовит файлы для раскатки ScanOVAL через групповые политики.
@@ -62,7 +62,7 @@ $utf8 = New-Object System.Text.UTF8Encoding($true)
 
 # --- startup-скрипт (SYSTEM)
 $deploy = @'
-#Requires -Version 5.1
+#Requires -Version 4.0
 # Startup-скрипт GPO. Выполняется от SYSTEM при загрузке АРМ.
 # Раскладывает дистрибутив, ставит ScanOVAL, регистрирует задачу сканирования.
 
