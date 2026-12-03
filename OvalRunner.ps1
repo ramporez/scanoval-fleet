@@ -75,6 +75,47 @@ if (-not ('W32Mouse.Native' -as [type])) {
 '@
 }
 
+# Работа с диалогом выбора файла напрямую через сообщения Windows.
+# UI Automation на этом диалоге ненадёжен: у поля и кнопки ControlType = Pane,
+# и паттерны на них не срабатывают. Сообщения же работают всегда.
+if (-not ('W32Dlg.Helper' -as [type])) {
+    Add-Type -Namespace W32Dlg -Name Helper -MemberDefinition @'
+[DllImport("user32.dll", CharSet=CharSet.Unicode)]
+public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam);
+
+[DllImport("user32.dll")]
+public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+[DllImport("user32.dll")]
+public static extern IntPtr GetDlgItem(IntPtr hDlg, int nIDDlgItem);
+
+[DllImport("user32.dll", CharSet=CharSet.Unicode)]
+public static extern IntPtr FindWindowEx(IntPtr hWndParent, IntPtr hWndChildAfter, string lpszClass, string lpszWindow);
+
+// Поле «Имя файла»: ComboBoxEx32 (1148) -> ComboBox -> Edit
+public static bool SetFileName(IntPtr hDlg, string path) {
+    IntPtr hEdit = IntPtr.Zero;
+    IntPtr hComboEx = GetDlgItem(hDlg, 1148);
+    if (hComboEx != IntPtr.Zero) {
+        IntPtr hCombo = FindWindowEx(hComboEx, IntPtr.Zero, "ComboBox", null);
+        if (hCombo != IntPtr.Zero) hEdit = FindWindowEx(hCombo, IntPtr.Zero, "Edit", null);
+        if (hEdit == IntPtr.Zero) hEdit = FindWindowEx(hComboEx, IntPtr.Zero, "Edit", null);
+    }
+    if (hEdit == IntPtr.Zero) return false;
+    SendMessage(hEdit, 0x000C, IntPtr.Zero, path);   // WM_SETTEXT
+    return true;
+}
+
+// Кнопка «Открыть» — стандартный IDOK
+public static bool ClickOk(IntPtr hDlg) {
+    IntPtr hOk = GetDlgItem(hDlg, 1);
+    if (hOk == IntPtr.Zero) return false;
+    SendMessage(hOk, 0x00F5, IntPtr.Zero, IntPtr.Zero);   // BM_CLICK
+    return true;
+}
+'@
+}
+
 $AE = [System.Windows.Automation.AutomationElement]
 $TS = [System.Windows.Automation.TreeScope]
 $CT = [System.Windows.Automation.ControlType]
@@ -323,21 +364,48 @@ function Close-ModalDialogs {
 
 function Set-FileDialogPath {
     <#
-        Вводит путь в диалог выбора файла.
-        В диалоге Windows и поле «Имя файла», и кнопка «Открыть» имеют
-        ControlType = Pane, а не Edit и не Button. Поэтому искать надо
-        по ClassName и AutomationId:
-            [Pane] id=1148 cls=ComboBoxEx32
-              [Pane] id=1148 cls=ComboBox
-                [Pane] id=1148 cls=Edit      <- поле ввода
-            [Pane] "Открыть" id=1 cls=Button <- кнопка
-        Поиск по ControlType приводил к тому, что путь попадал в поле поиска,
-        а диалог уходил в режим поиска вместо выбора файла.
+        Вводит путь в диалог выбора файла и подтверждает выбор.
+        Основной способ — сообщения Windows: WM_SETTEXT в поле «Имя файла»
+        и BM_CLICK в кнопку «Открыть».
+        UI Automation на этом диалоге ненадёжен: у поля и у кнопки
+        ControlType = Pane, и паттерны на них не срабатывают. Поэтому UIA
+        оставлен только как запасной путь.
     #>
     param(
         [System.Windows.Automation.AutomationElement]$DialogRoot,
         [string]$Path
     )
+
+    $hDlg = [IntPtr]::Zero
+    try { $hDlg = [IntPtr]$DialogRoot.Current.NativeWindowHandle } catch { }
+
+    # --- основной путь: сообщения Windows, мимо UI Automation
+    if ($hDlg -ne [IntPtr]::Zero) {
+        $set = $false
+        try { $set = [W32Dlg.Helper]::SetFileName($hDlg, $Path) } catch { }
+
+        if ($set) {
+            Write-Log ("  путь введён (WM_SETTEXT): {0}" -f $Path)
+            Start-Sleep -Milliseconds 500
+
+            $clicked = $false
+            try { $clicked = [W32Dlg.Helper]::ClickOk($hDlg) } catch { }
+
+            if ($clicked) {
+                Write-Log '  нажато «Открыть» (BM_CLICK)'
+                Start-Sleep -Milliseconds 800
+                return $true
+            }
+            Write-Log '  кнопка «Открыть» не нажалась сообщением' 'WARN'
+        } else {
+            Write-Log '  не удалось записать путь в поле (WM_SETTEXT)' 'WARN'
+        }
+    } else {
+        Write-Log '  у диалога нет дескриптора окна' 'WARN'
+    }
+
+    # --- запасной путь: UI Automation
+    Write-Log '  пробую через UI Automation' 'WARN'
 
     $target = $null
     $kind = ''
@@ -345,32 +413,10 @@ function Set-FileDialogPath {
     $cId  = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, '1148')
     $cCls = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, 'Edit')
 
-    # 1) поле ввода: AutomationId 1148 + ClassName Edit
     try {
         $target = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($cId, $cCls)))
         if ($target) { $kind = 'Edit 1148' }
     } catch { }
-
-    # 2) любое поле с ClassName Edit и AutomationId 1148 (перебором)
-    if (-not $target) {
-        try {
-            $all = $DialogRoot.FindAll($TS::Descendants, $cCls)
-            foreach ($e in $all) {
-                try {
-                    if ($e.Current.AutomationId -eq '1148') { $target = $e; $kind = 'Edit 1148 (перебор)'; break }
-                } catch { }
-            }
-        } catch { }
-    }
-
-    # 3) последнее средство: первое поле ввода, кроме поля поиска
-    if (-not $target) {
-        try {
-            $nodes = Get-Tree -Root $DialogRoot -MaxDepth 10
-            $n = $nodes | Where-Object { $_.Class -eq 'Edit' -and $_.Name -notmatch '(?i)поле поиска|search' } | Select-Object -First 1
-            if ($n) { $target = $n.Element; $kind = 'первое поле ввода' }
-        } catch { }
-    }
 
     if (-not $target) {
         Write-Log '  поле имени файла не найдено' 'ERR'
@@ -379,27 +425,12 @@ function Set-FileDialogPath {
     }
 
     $done = $false
-
-    # 1) ValuePattern на самом поле
     try {
         $vp = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
         $vp.SetValue($Path)
         Write-Log ("  путь введён ({0}): {1}" -f $kind, $Path)
         $done = $true
     } catch { }
-
-    # 2) ValuePattern на вложенном Edit — если попали в ComboBox
-    if (-not $done) {
-        try {
-            $inner = $target.FindFirst($TS::Descendants, $cCls)
-            if ($inner) {
-                $vp = $inner.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-                $vp.SetValue($Path)
-                Write-Log ("  путь введён во вложенное поле ({0}): {1}" -f $kind, $Path)
-                $done = $true
-            }
-        } catch { }
-    }
 
     if (-not $done) {
         Write-Log '  не удалось ввести путь: нет ValuePattern' 'ERR'
@@ -409,20 +440,12 @@ function Set-FileDialogPath {
 
     Start-Sleep -Milliseconds 400
 
-    # кнопка подтверждения: AutomationId 1 (стандартный IDOK) + ClassName Button
     $ok = $null
     try {
-        $cId1  = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, '1')
-        $cBtn  = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, 'Button')
+        $cId1 = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, '1')
+        $cBtn = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, 'Button')
         $ok = $DialogRoot.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($cId1, $cBtn)))
     } catch { }
-
-    if (-not $ok) {
-        try {
-            $cName = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, 'Открыть')
-            $ok = $DialogRoot.FindFirst($TS::Descendants, $cName)
-        } catch { }
-    }
 
     if (-not $ok) {
         Write-Log '  кнопка «Открыть» не найдена' 'ERR'

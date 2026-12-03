@@ -1695,6 +1695,20 @@ Build-Package
 Show-Summary
 
 Write-Host ''
-Write-Log ("Готово. Отчёты и архив: " + (Join-Path $script:Cfg.CollectDir 'Итог')) 'OK'
+
+$total     = @($script:Arms).Count
+$collected = @($script:Arms | Where-Object { $_.Collected }).Count
+
+if ($total -gt 0 -and $collected -eq 0) {
+    Write-Log ("Работа НЕ выполнена: ни одного отчёта из {0} АРМ не собрано." -f $total) 'ERR'
+    Write-Log 'Смотри runner_<хост>.log и status_<хост>.txt в папке сбора — там причина по каждому АРМ.' 'WARN'
+    exit 1
+}
+
+if ($collected -lt $total) {
+    Write-Log ("Готово частично: собрано {0} из {1}. Остальные — в Сводка.csv." -f $collected, $total) 'WARN'
+} else {
+    Write-Log ("Готово. Отчёты и архив: " + (Join-Path $script:Cfg.CollectDir 'Итог')) 'OK'
+}
 
 #endregion
