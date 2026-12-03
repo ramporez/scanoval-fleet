@@ -71,6 +71,7 @@ param(
     [int]           $ScanTimeoutMin     = 30,
     [int]           $ScanAttempts       = 3,
     [switch]        $AgentAsSystem,
+    [switch]        $RepairSmb,
     [int]           $MaxParallel        = 1,
     [string]        $NamePattern        = 'ARM[-_ ]?{0}',
     [switch]        $UseAD,
@@ -102,6 +103,7 @@ $script:Cfg = @{
     TimeoutMin      = $ScanTimeoutMin
     ScanAttempts    = $ScanAttempts
     AgentAsSystem   = [bool]$AgentAsSystem
+    RepairSmb       = [bool]$RepairSmb
     MaxParallel     = $MaxParallel
     NamePattern     = $NamePattern
     UseAD           = [bool]$UseAD
@@ -1255,6 +1257,67 @@ function Test-TargetName {
     return ('недопустимые символы: ' + ($bad -join ' '))
 }
 
+function Repair-SmbAccess {
+    <#
+        Пытается включить SMB на машине, у которой закрыт порт 445.
+        Работает через RPC (порт 135): если он открыт, можно поднять службу
+        «Сервер», включить правила файрвола «Общий доступ к файлам и принтерам»
+        и перевести профиль сети в частный.
+
+        Без 445 раскатка через C$ и сбор отчётов невозможны, а другого пути
+        к машине у скрипта нет. Поэтому это не «починка ради галочки»,
+        а единственный способ дотянуться.
+
+        Возвращает текст: что удалось и что нет.
+    #>
+    param([string]$Target)
+
+    if (-not (Test-TcpPort -Computer $Target -Port 135 -TimeoutMs 2000)) {
+        return 'машина не отвечает и по RPC (135) — выключена или RPC заблокирован'
+    }
+
+    $done = @()
+
+    # 1) служба «Сервер» — она держит общие ресурсы и порт 445
+    try {
+        $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='LanmanServer'" -ComputerName $Target -ErrorAction Stop
+        if ($svc) {
+            if ($svc.StartMode -eq 'Disabled') {
+                $c = Invoke-CimMethod -InputObject $svc -MethodName ChangeStartMode -Arguments @{ StartMode = 'Automatic' } -ErrorAction Stop
+                if ($c.ReturnValue -eq 0) { $done += 'служба «Сервер»: автозапуск включён' }
+            }
+            if ($svc.State -ne 'Running') {
+                $r = Invoke-CimMethod -InputObject $svc -MethodName StartService -ErrorAction Stop
+                if ($r.ReturnValue -eq 0) { $done += 'служба «Сервер» запущена' }
+                else { $done += ('служба «Сервер»: код ' + $r.ReturnValue) }
+            } else {
+                $done += 'служба «Сервер» уже работала'
+            }
+        }
+    } catch {
+        $done += ('служба «Сервер»: ' + $_.Exception.Message)
+    }
+
+    # 2) правила файрвола для общего доступа к файлам и принтерам
+    try {
+        $cmd = 'netsh advfirewall firewall set rule group="File and Printer Sharing" new enable=Yes'
+        $p = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd } -ComputerName $Target -ErrorAction Stop
+        if ($p.ReturnValue -eq 0) { $done += 'правила файрвола включены' }
+        else { $done += ('файрвол: код ' + $p.ReturnValue) }
+    } catch {
+        $done += ('файрвол: ' + $_.Exception.Message)
+    }
+
+    # 3) профиль сети: на «Общедоступной» правила файрвола не действуют
+    try {
+        $cmd = 'powershell -NoProfile -Command "Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq ''Public'' } | Set-NetConnectionProfile -NetworkCategory Private"'
+        $p = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd } -ComputerName $Target -ErrorAction Stop
+        if ($p.ReturnValue -eq 0) { $done += 'профиль сети переведён в частный (если был общедоступный)' }
+    } catch { }
+
+    return ($done -join '; ')
+}
+
 function Deploy-Fleet {
     Write-Step 'Раскатка и проверка доступности'
 
@@ -1282,6 +1345,15 @@ function Deploy-Fleet {
         }
 
         $peer = Get-TcpPeerAddress -Computer $target -Port 445
+
+        if (-not $peer -and $script:Cfg.RepairSmb) {
+            Write-Log ("{0}: порт 445 закрыт — пробую включить SMB через RPC" -f $c) 'WARN'
+            $rep = Repair-SmbAccess -Target $target
+            Write-Log ("{0}: {1}" -f $c, $rep) 'WARN'
+            Start-Sleep -Seconds 5
+            $peer = Get-TcpPeerAddress -Computer $target -Port 445
+            if ($peer) { Write-Log ("{0}: порт 445 открылся" -f $c) 'OK' }
+        }
 
         if (-not $peer -and $target -ne $c) {
             Write-Log ("{0}: по адресу {1} не отвечает, пробую по имени" -f $c, $target) 'WARN'
