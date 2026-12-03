@@ -673,76 +673,92 @@ try {
 
     # --- загрузка списка уязвимостей
     # Кнопки опознаются по классу контейнера: у них нет текстовых подписей.
-    $defs = @($jobData.Definitions)
-    foreach ($def in $defs) {
+    # Оба XML отдаём ОДНИМ диалогом: подсказка в окне говорит «файла/файлов»,
+    # а после первой загрузки кнопка выбора перестаёт реагировать на нажатие.
+    $defs = @()
+    foreach ($def in @($jobData.Definitions)) {
         if (-not $def) { continue }
         if (-not (Test-Path -LiteralPath $def)) {
             Write-Log ("Файл уязвимостей недоступен: {0}" -f $def) 'WARN'
             continue
         }
+        $defs += $def
+    }
 
-        Write-Log ("Загрузка списка уязвимостей: {0}" -f (Split-Path $def -Leaf))
+    if ($defs.Count -eq 0) {
+        throw 'ни одного файла уязвимостей не найдено на АРМ'
+    }
 
-        $loadBtn = Find-ControlButton -Root $win -ControlClass 'FileOpenControl' -Index 0 -State Enabled -TimeoutSec 30
-        if (-not $loadBtn) {
-            Write-Tree -Caption 'нет FileOpenControl' -Root $win
-            throw 'кнопка выбора файла уязвимостей не найдена'
-        }
+    foreach ($d in $defs) {
+        Write-Log ("Файл уязвимостей: {0}" -f (Split-Path $d -Leaf))
+    }
 
-        [void](Invoke-Element -Element $loadBtn)
+    # несколько файлов передаются в поле имени одной строкой, каждый в кавычках
+    if ($defs.Count -eq 1) {
+        $pathArg = $defs[0]
+    } else {
+        $pathArg = (($defs | ForEach-Object { '"' + $_ + '"' }) -join ' ')
+    }
+
+    $loadBtn = Find-ControlButton -Root $win -ControlClass 'FileOpenControl' -Index 0 -State Enabled -TimeoutSec 30
+    if (-not $loadBtn) {
+        Write-Tree -Caption 'нет FileOpenControl' -Root $win
+        throw 'кнопка выбора файла уязвимостей не найдена'
+    }
+
+    [void](Invoke-Element -Element $loadBtn)
+    Start-Sleep -Seconds 2
+    Dismiss-AccessPrompt
+
+    # InvokePattern на этой кнопке может отработать вхолостую: ошибки нет,
+    # а диалог не появляется. Тогда жмём мышью по её координатам.
+    $dlg = Get-FileDialog -TimeoutSec 8
+    if (-not $dlg) {
+        Write-Log '  диалог не появился после InvokePattern — пробую клик мышью' 'WARN'
+        [void](Invoke-Element -Element $loadBtn -ForceMouse)
         Start-Sleep -Seconds 2
         Dismiss-AccessPrompt
-
-        # InvokePattern на этой кнопке может отработать вхолостую: ошибки нет,
-        # а диалог не появляется. Тогда жмём мышью по её координатам.
-        $dlg = Get-FileDialog -TimeoutSec 8
-        if (-not $dlg) {
-            Write-Log '  диалог не появился после InvokePattern — пробую клик мышью' 'WARN'
-            [void](Invoke-Element -Element $loadBtn -ForceMouse)
-            Start-Sleep -Seconds 2
-            Dismiss-AccessPrompt
-            $dlg = Get-FileDialog -TimeoutSec 15
-        }
-
-        if (-not $dlg) {
-            Write-TopWindows -Caption 'после нажатия кнопки выбора XML'
-            throw 'диалог выбора файла не открылся'
-        }
-        Write-Log 'Диалог выбора файла открыт'
-        Write-Tree -Caption 'диалог выбора файла' -Root $dlg
-        [void](Set-FileDialogPath -DialogRoot $dlg -Path $def)
-
-        # диалог должен закрыться. Если он на месте — файл не выбран,
-        # и дальше ждать разбора списка бессмысленно.
-        Start-Sleep -Seconds 2
-        $still = Get-FileDialog -TimeoutSec 2
-        if ($still) {
-            Write-Log '  диалог не закрылся — файл не выбран' 'ERR'
-            Write-Tree -Caption 'диалог после ввода пути' -Root $still
-            throw 'диалог выбора файла не закрылся после ввода пути'
-        }
-        Write-Log '  файл выбран, диалог закрыт'
-
-        # список разобран, когда становится активной кнопка запуска
-        Write-Log '  ожидаю разбора списка...'
-        $listDeadline = (Get-Date).AddMinutes(3)
-        $startBtn = $null
-        $tick = 0
-
-        while ((Get-Date) -lt $listDeadline) {
-            $startBtn = Find-ControlButton -Root $win -ControlClass 'StartStopControl' -Index 0 -State Enabled -TimeoutSec 5
-            if ($startBtn) { break }
-
-            $tick++
-            Write-Log ('    ...ещё разбирается, прошло {0} с' -f ($tick * 5))
-        }
-
-        if (-not $startBtn) {
-            Write-Tree -Caption 'кнопка запуска не активировалась' -Root $win
-            throw 'список уязвимостей не разобрался за 3 минуты'
-        }
-        Write-Log '  список разобран'
+        $dlg = Get-FileDialog -TimeoutSec 15
     }
+
+    if (-not $dlg) {
+        Write-TopWindows -Caption 'после нажатия кнопки выбора XML'
+        throw 'диалог выбора файла не открылся'
+    }
+
+    Write-Log 'Диалог выбора файла открыт'
+    [void](Set-FileDialogPath -DialogRoot $dlg -Path $pathArg)
+
+    # диалог должен закрыться. Если он на месте — файлы не выбраны,
+    # и дальше ждать разбора списка бессмысленно.
+    Start-Sleep -Seconds 2
+    $still = Get-FileDialog -TimeoutSec 2
+    if ($still) {
+        Write-Log '  диалог не закрылся — файлы не выбраны' 'ERR'
+        Write-Tree -Caption 'диалог после ввода пути' -Root $still
+        throw 'диалог выбора файла не закрылся после ввода пути'
+    }
+    Write-Log '  файлы выбраны, диалог закрыт'
+
+    # список разобран, когда становится активной кнопка запуска
+    Write-Log '  ожидаю разбора списка...'
+    $listDeadline = (Get-Date).AddMinutes(5)
+    $startBtn = $null
+    $tick = 0
+
+    while ((Get-Date) -lt $listDeadline) {
+        $startBtn = Find-ControlButton -Root $win -ControlClass 'StartStopControl' -Index 0 -State Enabled -TimeoutSec 5
+        if ($startBtn) { break }
+
+        $tick++
+        Write-Log ('    ...ещё разбирается, прошло {0} с' -f ($tick * 5))
+    }
+
+    if (-not $startBtn) {
+        Write-Tree -Caption 'кнопка запуска не активировалась' -Root $win
+        throw 'список уязвимостей не разобрался за 5 минут'
+    }
+    Write-Log '  список разобран'
 
     # --- запуск проверки
     Write-Log 'Запуск проверки...'
