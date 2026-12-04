@@ -400,6 +400,19 @@ function Resolve-Configuration {
         }
     }
 
+    # --- упаковка без сети: дистрибутив и список уязвимостей не нужны
+    if ($PackageOnly) {
+        if (-not $script:Cfg.CollectDir) {
+            throw 'Для -PackageOnly нужен -CollectDir: папка, где лежат готовые HTML-отчёты.'
+        }
+        if (-not (Test-Path -LiteralPath $script:Cfg.CollectDir)) {
+            throw "Папка сбора не найдена: $($script:Cfg.CollectDir)"
+        }
+        $script:LogFile = Join-Path $script:Cfg.CollectDir 'fleet.log'
+        Write-Log ("Папка сбора: " + $script:Cfg.CollectDir) 'OK'
+        return
+    }
+
     if (-not $script:MsiPath -and $script:Cfg.InstallMode -eq 'Msi') {
         throw "В папке $($script:Cfg.SourceDir) не найден scanoval.msi"
     }
@@ -1747,6 +1760,30 @@ function Build-Act {
     Write-Log ("Актов сформировано: {0}" -f $made) 'OK'
 }
 
+function New-OvalZip {
+    <#
+        Zip без дублей записей. CreateFromDirectory падает, если файл уже есть,
+        поэтому архив пересоздаём, а при повторной упаковке в ту же папку
+        (сбор + упаковка за один запуск) старый просто перезаписываем.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$SourceDir,
+        [Parameter(Mandatory)][string]$Destination
+    )
+
+    if (Test-Path -LiteralPath $Destination) {
+        Remove-Item -LiteralPath $Destination -Force
+    }
+
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $SourceDir,
+        $Destination,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $false,
+        [System.Text.Encoding]::UTF8
+    )
+}
+
 function Build-Package {
     Write-Step 'Упаковка по требованиям приказа'
 
@@ -1767,13 +1804,7 @@ function Build-Package {
         Copy-Item -LiteralPath $html -Destination (Join-Path $tmp $a.ReportFile) -Force
 
         $zip = Join-Path $pkgRoot ($name + '.zip')
-        [System.IO.Compression.ZipFile]::CreateFromDirectory(
-            $tmp,
-            $zip,
-            [System.IO.Compression.CompressionLevel]::Optimal,
-            $false,
-            [System.Text.Encoding]::UTF8
-        )
+        New-OvalZip -SourceDir $tmp -Destination $zip
         Remove-Item -LiteralPath $tmp -Recurse -Force
         $made++
         Write-Log ("{0}.zip" -f $name) 'OK'
@@ -1791,13 +1822,7 @@ function Build-Package {
     New-Item -ItemType Directory -Force -Path $finalDir | Out-Null
     $final = Join-Path $finalDir ($archName + '.zip')
 
-    [System.IO.Compression.ZipFile]::CreateFromDirectory(
-        $pkgRoot,
-        $final,
-        [System.IO.Compression.CompressionLevel]::Optimal,
-        $false,
-        [System.Text.Encoding]::UTF8
-    )
+    New-OvalZip -SourceDir $pkgRoot -Destination $final
 
     Write-Log ("Упаковано {0} отчётов" -f $made) 'OK'
     Write-Log ("Итоговый архив: $final") 'OK'
@@ -1896,11 +1921,36 @@ if ($noHost.Count -gt 0) {
 }
 
 if ($PackageOnly) {
+    # Отчёты берём из папки сбора, но не по шаблону имени, а по самой машине:
+    # в имени отчёта есть только ИСПДн и номер АРМ, имени компьютера нет.
+    # Если две записи списка дают одинаковое имя (пример: два АРМ на одном IP),
+    # вторая осталась бы без отчёта. Поэтому ищем по двум признакам:
+    # сначала точное имя по шаблону, затем любой HTML, где есть номер АРМ.
+    $reportFiles = @(Get-ChildItem -LiteralPath $script:Cfg.CollectDir -Filter '*.html' -File -ErrorAction SilentlyContinue)
+    $used = @{}
+
     foreach ($a in $script:Arms) {
         $rn = (Get-SafeFileName (Expand-Name -Template $script:Cfg.ReportTemplate -Arm $a)) + '.html'
-        $exists = Test-Path -LiteralPath (Join-Path $script:Cfg.CollectDir $rn)
-        $a | Add-Member -NotePropertyName Collected    -NotePropertyValue $exists -Force
-        $a | Add-Member -NotePropertyName ReportFile   -NotePropertyValue $rn     -Force
+        $found = $null
+
+        if ((Test-Path -LiteralPath (Join-Path $script:Cfg.CollectDir $rn)) -and -not $used.ContainsKey($rn)) {
+            $found = $rn
+        }
+
+        if (-not $found) {
+            $alt = @($reportFiles |
+                Where-Object { -not $used.ContainsKey($_.Name) -and $_.Name -match ('АРМ\s*№?\s*' + [regex]::Escape([string]$a.Arm) + '(?!\d)') } |
+                Sort-Object LastWriteTime -Descending)
+            if ($alt.Count -gt 0) {
+                $found = $alt[0].Name
+                Write-Log ("{0}: отчёт взят по номеру АРМ — {1}" -f $a.Host, $found) 'WARN'
+            }
+        }
+
+        if ($found) { $used[$found] = $true }
+
+        $a | Add-Member -NotePropertyName Collected    -NotePropertyValue ([bool]$found) -Force
+        $a | Add-Member -NotePropertyName ReportFile   -NotePropertyValue $(if ($found) { $found } else { $rn }) -Force
         $a | Add-Member -NotePropertyName Online       -NotePropertyValue $true   -Force
         $a | Add-Member -NotePropertyName DeployStatus -NotePropertyValue 'skip'  -Force
         $a | Add-Member -NotePropertyName ScanStatus   -NotePropertyValue 'skip'  -Force
@@ -1910,6 +1960,17 @@ if ($PackageOnly) {
             $a | Add-Member -NotePropertyName IpList   -NotePropertyValue ''      -Force
         }
     }
+
+    # какие HTML в папке никому не достались — чтобы их не потерять
+    $left = @($reportFiles | Where-Object { -not $used.ContainsKey($_.Name) })
+    if ($left.Count -gt 0) {
+        Write-Log ("В папке сбора есть отчёты, не привязанные к списку АРМ: {0}" -f $left.Count) 'WARN'
+        foreach ($f in $left) { Write-Log ("  " + $f.Name) 'WARN' }
+    }
+
+    $collected = @($script:Arms | Where-Object { $_.Collected }).Count
+    Write-Log ("Отчётов найдено: {0} из {1}" -f $collected, $script:Arms.Count) 'OK'
+
     Build-Package
     Show-Summary
     return
